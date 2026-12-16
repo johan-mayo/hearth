@@ -453,7 +453,7 @@ small { color: var(--ink-2); font-size: var(--fs-1); margin-left: 6px; font-weig
 .sheet::backdrop { background: rgb(4 12 22 / .55); }
 .sheet-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 20px; container: sheet / inline-size; }
 @media (max-width: 360px) { .sheet-body { padding: 18px 12px; } }
-.sheet h2 { font-size: var(--fs-4); font-weight: 700; letter-spacing: -.01em; }
+.sheet h2 { font-size: var(--fs-4); font-weight: 700; letter-spacing: -.01em; overflow-wrap: anywhere; }
 .sheet h3 { font-size: inherit; }
 .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .field { display: grid; gap: 5px; min-width: 0; }
@@ -497,6 +497,23 @@ small { color: var(--ink-2); font-size: var(--fs-1); margin-left: 6px; font-weig
   .table.positions td { padding: 0; border: 0; overflow-wrap: anywhere; }
   .positions td:nth-child(2) { grid-area: 2 / 1 / auto / -1; text-align: left; }
   .positions td:nth-child(2):empty { display: none; }
+}
+/* Large text on a phone: how wide four columns come out depends on the typeface, so a vest has its day and its × on one line,
+   and under them its shares and what they are worth, each with its column's name. */
+@container sheet (max-width: 14rem) {
+  .vests, .vests tbody, .vests tfoot { display: block; }
+  .vests thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .vests tr { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto; gap: 6px 12px; padding: 10px 0; border-top: 1px solid var(--rule); }
+  .vests tbody tr:first-child { border-top: 0; padding-top: 0; }
+  .vests tfoot tr { border-top: 2px solid var(--ink); }
+  .sheet .table.vests :is(tbody, tfoot) td { width: auto; padding: 0; border: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .vests td:first-child { grid-area: 1 / 1 / auto / span 2; }
+  .vests td:nth-child(2) { grid-area: 2 / 1; }
+  .vests td:nth-child(3) { grid-area: 2 / 2 / auto / -1; }
+  .vests td:last-child { grid-area: 1 / 3; }
+  .vests td:empty { display: none; }
+  .vests td[data-label]::before { content: attr(data-label); display: block; color: var(--ink-2); font-size: var(--fs-1); font-weight: 500; }
+  .sheet .table.vests .btn.small { padding-inline: 9px; }
 }
 .table.positions td { vertical-align: middle; }
 .table.positions select { max-width: 100%; padding: 4px 6px; border: 1px solid var(--field-edge); border-radius: 7px; background: var(--surface); color: inherit; font: inherit; font-size: var(--fs-2); }
@@ -1023,9 +1040,10 @@ button.txn:hover { background: var(--hover); }
 .dock .seg.who button { flex: 1 1 auto; max-width: 100%; min-height: 40px; padding: 4px 8px; border: 0; border-radius: 99px; font-size: min(var(--fs-2), 6.4vw); font-weight: 600; line-height: 1.15; overflow-wrap: break-word; }
 .dock .seg.who button[aria-pressed="true"] { background: var(--raised); color: var(--ink); box-shadow: 0 1px 3px rgb(14 33 50 / .18); }
 .dock .who-select { display: block; width: 100%; max-width: none; min-height: 44px; padding: 6px 14px; }
-.dock-tabs { display: flex; justify-content: space-between; margin-top: 4px; }
-.dock-tabs a { flex: 1 1 auto; display: grid; justify-items: center; align-content: center; gap: 3px; min-height: 52px; padding: 4px 0; border-radius: 14px; color: var(--ink-2); font-weight: 600; text-decoration: none; -webkit-tap-highlight-color: transparent; }
-.dock .tab-label { font-size: min(.6875rem, 3.5vw); line-height: 1.2; white-space: nowrap; }
+.dock-tabs { display: flex; justify-content: space-between; gap: 3px; margin-top: 4px; }
+.dock-tabs a { flex: 1 1 auto; min-width: 40px; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; align-content: center; gap: 3px; min-height: 52px; padding: 4px 0; border-radius: 14px; color: var(--ink-2); font-weight: 600; text-decoration: none; -webkit-tap-highlight-color: transparent; }
+/* How wide a name comes out depends on the typeface. There is always a gap between two; in one too wide for that, the end of a name goes. */
+.dock .tab-label { max-width: 100%; overflow-x: clip; text-overflow: ellipsis; font-size: min(.6875rem, 3.5vw); line-height: 1.2; white-space: nowrap; }
 .tab-icon { position: relative; display: grid; place-items: center; padding: 2px 11px; border-radius: 99px; }
 /* Where you are is said by shape as well as colour: the drawing sits in a filled pill and its name is heavier. */
 .dock-tabs a[aria-current="page"] { color: var(--ink); font-weight: 700; }
@@ -1051,14 +1069,16 @@ button.txn:hover { background: var(--hover); }
 }
 /* The word gives way to the month where the two do not fit; the mark stays. */
 @container top (max-width: 20.5rem) { .brand > span:last-child:not(.mark) { display: none; } }
-/* The narrowest phones: nearer the edges, and the names a point smaller, so that there is air between them. */
+/* The narrowest phones: nearer the edges. */
 @media (max-width: 350px) {
   .dock { left: 6px; right: 6px; max-width: calc(100vw - 12px); }
   .dock-full { padding: 6px 5px; }
-  .dock .tab-label { font-size: 10px; letter-spacing: -.01em; }
 }
-/* Larger text: six names no longer fit on a line at a size worth reading, so they make two rows of three. */
-@container dock (max-width: 17rem) {
+/* Whether six names fit on a line goes by how wide the nav is for the size of its text. These leave room for a wide typeface:
+   first the names are lighter, which is narrower, then a point smaller, and then they make two rows of three. */
+@container dock (max-width: 21.25rem) { .dock-tabs a:not([aria-current="page"]) { font-weight: 500; } }
+@container dock (max-width: 20.4rem) { .dock .tab-label { font-size: .625rem; letter-spacing: -.01em; } }
+@container dock (max-width: 18.5rem) {
   .dock-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .dock .tab-label { font-size: min(.75rem, 5.6vw); }
 }

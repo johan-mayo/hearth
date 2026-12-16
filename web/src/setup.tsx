@@ -644,19 +644,20 @@ function VestingForm({ account, d, onClose, onChanged }: { account: Account; d: 
 
       {mine.length > 0 && (
         <>
-          <table className="table num">
-            <thead><tr><th scope="col">Vests on</th><th scope="col">Shares</th><th scope="col">Worth today</th><th scope="col"><span className="sr">Remove</span></th></tr></thead>
-            <tbody>
+          {/* The roles are spelled out because a narrow dialog lays each row out on several lines, as a holding's is. */}
+          <table className="table num vests" role="table">
+            <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Vests on</th><th role="columnheader" scope="col">Shares</th><th role="columnheader" scope="col">Worth today</th><th role="columnheader" scope="col"><span className="sr">Remove</span></th></tr></thead>
+            <tbody role="rowgroup">
               {shown.map((v) => (
-                <tr key={v.id}>
-                  <td>{dayMonthYear(v.vest_on)} <small>{v.symbol}</small></td>
-                  <td>{count(v.shares)}</td>
-                  <td>{v.value_cents === null ? "—" : money(v.value_cents)}</td>
-                  <td><button type="button" className="btn quiet small" disabled={busy} aria-label={`Remove the ${v.symbol} vest on ${dayMonthYear(v.vest_on)}`} onClick={() => change({ remove: v.id })}>×</button></td>
+                <tr role="row" key={v.id}>
+                  <td role="cell">{dayMonthYear(v.vest_on)} <small>{v.symbol}</small></td>
+                  <td role="cell" data-label="Shares">{count(v.shares)}</td>
+                  <td role="cell" data-label="Worth today">{v.value_cents === null ? "—" : money(v.value_cents)}</td>
+                  <td role="cell"><button type="button" className="btn quiet small" disabled={busy} aria-label={`Remove the ${v.symbol} vest on ${dayMonthYear(v.vest_on)}`} onClick={() => change({ remove: v.id })}>×</button></td>
                 </tr>
               ))}
             </tbody>
-            <tfoot><tr><td>{plural(mine.length, "vest")}{mine.length > shown.length && <small><button type="button" className="link" onClick={() => setShowAll(true)}>show all</button></small>}</td><td>{count(mine.reduce((n, v) => n + v.shares, 0))}</td><td>{worth === null ? "—" : money(worth)}</td><td /></tr></tfoot>
+            <tfoot role="rowgroup"><tr role="row"><td role="cell">{plural(mine.length, "vest")}{mine.length > shown.length && <small><button type="button" className="link" onClick={() => setShowAll(true)}>show all</button></small>}</td><td role="cell" data-label="Shares">{count(mine.reduce((n, v) => n + v.shares, 0))}</td><td role="cell" data-label="Worth today">{worth === null ? "—" : money(worth)}</td><td role="cell" /></tr></tfoot>
           </table>
           {symbols.map((s) => <SharePrice key={s.symbol} s={s} busy={busy} onSave={(price) => change({ price: { symbol: s.symbol, price } })} />)}
         </>
