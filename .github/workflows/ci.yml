@@ -54,5 +54,11 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+
+      # The runner image has two browsers. Its Chromium is a bare snapshot, and Ubuntu 24.04 won't let that start
+      # its sandbox. Its Google Chrome is installed from the package, which brings what the sandbox needs.
       - run: pnpm test
+        env:
+          HEARTH_TEST_CHROMIUM: /usr/bin/google-chrome
+
       - run: pnpm build
