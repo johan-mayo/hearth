@@ -57,6 +57,7 @@ function handles(p: Page, path: string, url: string) {
   return {
     p, url, press, fill, button,
     tab: () => key("Tab", 9), enter: () => key("Enter", 13, "\r"), escape: () => key("Escape", 27),
+    /** What came of the last press is said before the list has been read again: wait for the list too before reading it, or pressing what is in it. */
     said: (text: string) => p.until(`(document.querySelector('${NOTE}')?.textContent ?? '').includes(${JSON.stringify(text)})`, `"${text}"`),
     /** The names in one section of the tile, in order. */
     rows: (kind: "bill" | "subscription") => p.run<string[]>(`[...document.querySelectorAll('#renewals-${kind} .rows > button')].map((b) => [...b.querySelector('span').childNodes].find((x) => x.nodeType === 3).textContent)`),
@@ -267,7 +268,7 @@ test("with nothing to suggest the tile says when there will be, and an item can 
   const card = addAccount(db, { name: "Card", type: "credit_card", owner: "Alex" });
   db.prepare("INSERT INTO transactions (account_id, posted_on, amount_cents, description, dedupe_key) VALUES (?, ?, -1500, 'Sample Bistro', 'k1')").run(card, today());
   db.close();
-  return onSpending(path, async ({ p, text, press, fill, closed, said, list }) => {
+  return onSpending(path, async ({ p, text, press, fill, closed, said, has, list }) => {
     assert.match(await text("document.querySelector('.recurring')"), /Nothing on the list yet\. Hearth suggests a bill or subscription once it has been charged a few months running, or twice, a year apart\. You can also add one by hand\./);
     await press(".recurring", "Add recurring item");
     // In a household of one it goes without saying whose it is.
@@ -278,6 +279,7 @@ test("with nothing to suggest the tile says when there will be, and an item can 
     await closed();
     await said("Pixelbox Gym is on the list, under Subscriptions.");
     assert.equal(list().subscription.items[0]!.next_charge_on, null);
+    await has("subscription", "Pixelbox Gym");
     assert.match(await text("document.querySelector('.recurring')"), /Pixelbox Gym no date yet/);
   });
 });
@@ -292,12 +294,15 @@ test("on a phone nothing is wider than the screen, and the whole of it can be do
     await enter();
     await said(`${name} is on the list`);
     // The keyboard is on what was said, with Undo the next stop.
-    assert.ok((await focused()).startsWith(`${name} is on the list`));
+    await p.until(`document.activeElement.textContent.startsWith(${JSON.stringify(`${name} is on the list`)})`, "the keyboard to be on what was said");
+    await p.until("!!document.querySelector('.renewal-sections')", "the list with it");
     await tab();
     assert.equal(await focused(), "Undo");
     await enter();
     await said("Undone.");
     assert.deepEqual(list().bill.items.concat(list().subscription.items), []);
+    // The item is still over the suggestions until the list has been read again, and they move up when it goes.
+    await p.until("!document.querySelector('.renewal-sections')", "the list to be empty again");
 
     await press(".renewal-asks", "Show all");
     await press(".renewal-asks", "Confirm: Sample Court");
