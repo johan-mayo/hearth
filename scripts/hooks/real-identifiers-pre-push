@@ -1,0 +1,5 @@
+#!/bin/sh
+# The public repository's pre-push hook: stops a push that holds anything on the private list of real
+# identifiers. The check itself is real-identifiers.mts, which is installed beside this file.
+# If node or that file is missing, this fails, and git sends nothing.
+exec node --disable-warning=ExperimentalWarning "$(dirname -- "$0")/real-identifiers.mts" push "$@"

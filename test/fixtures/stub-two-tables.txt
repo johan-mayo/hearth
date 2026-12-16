@@ -1,0 +1,19 @@
+SYNTHETIC FIXTURE: every name, date and figure here is invented
+demo_household=synthetic
+
+  ACME CORP
+  Pay Statement
+
+  Employee: Jane Example
+  Pay Period: 05/16/2026 to 05/31/2026
+  Pay Date: 06/05/2026
+
+  Earnings        Rate  Hours    Current         YTD      Taxes and Deductions       Current         YTD
+  Regular Pay    40.00  80.00   3,200.00   32,000.00      Federal Income Tax          400.00    4,000.00
+  Overtime       60.00  10.00     600.00    6,000.00      Social Security             250.00    2,500.00
+  Bonus                           200.00    2,000.00      Medicare                     60.00      600.00
+                                                          State Income Tax            140.00    1,400.00
+  Gross Pay                     4,000.00   40,000.00      401(k)                      200.00    2,000.00
+                                                          Health Insurance            150.00    1,500.00
+                                                          Total Deductions          1,200.00   12,000.00
+  Net Pay                       2,800.00   28,000.00      401(k) Employer Match                 1,000.00

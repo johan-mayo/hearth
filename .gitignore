@@ -1,0 +1,19 @@
+node_modules/
+web/dist/
+.demo/
+# Financial data never belongs in the repo. The database lives outside it by
+# default (~/.local/share/home-finance); these catch strays.
+*.db
+*.db-journal
+*.sqlite*
+*-wal
+*-shm
+*.csv
+*.ofx
+*.qfx
+*.qbo
+*.pdf
+# Encrypted backups, and whole repositories packed into one file.
+*.age
+*.bundle
+.env*

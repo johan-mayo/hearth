@@ -1,0 +1,39 @@
+{
+  "name": "home-finance",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Local-first household finance database with a read-only MCP server",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "fin": "./bin/fin"
+  },
+  "scripts": {
+    "fin": "node --disable-warning=ExperimentalWarning src/cli.ts",
+    "mcp": "node --disable-warning=ExperimentalWarning src/mcp.ts",
+    "test": "node --disable-warning=ExperimentalWarning --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit && pnpm --dir web typecheck",
+    "api": "node --disable-warning=ExperimentalWarning src/server.ts",
+    "dev:api": "node --disable-warning=ExperimentalWarning --watch src/server.ts",
+    "dev:web": "pnpm --dir web dev",
+    "dev": "pnpm run \"/^dev:/\"",
+    "scan:public": "node --disable-warning=ExperimentalWarning scripts/public-scan.ts",
+    "build": "pnpm --dir web build",
+    "start": "pnpm build && pnpm api",
+    "demo:seed": "FIN_DB=.demo/finance.db node --disable-warning=ExperimentalWarning src/seed-demo.ts --reset",
+    "demo": "pnpm demo:seed && pnpm build && FIN_DB=.demo/finance.db PORT=4781 pnpm api",
+    "demo:fresh": "pnpm build && rm -f .demo/fresh.db .demo/fresh.db-wal .demo/fresh.db-shm && mkdir -p .demo && FIN_DB=.demo/fresh.db PORT=4782 pnpm api"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "csv-parse": "^7.0.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2"
+  }
+}
