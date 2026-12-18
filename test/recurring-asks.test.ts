@@ -19,11 +19,13 @@ let n = 0;
 function household() {
   const h = renewals(join(dir, `h${n++}.db`));
   const act = (action: string, fields: Record<string, unknown> = {}, day = TODAY) => changeRecurring(h.db, { action, ...fields }, day);
+  /** Undoes what `done` is the answer to. */
+  const back = (done: { id: number; receipt: string | null }, day = TODAY) => act("undo", { id: done.id, receipt: done.receipt }, day);
   const item = (id: number, day = TODAY, who?: string) => recurringItems(h.db, day, who).find((i) => i.id === id)!;
   const price = (id: number, day = TODAY) => { const p = item(id, day).price; return p && [p.was_cents, p.now_cents]; };
   const nudge = (id: number, day = TODAY, who?: string) => item(id, day, who)?.nudge ?? null;
   const refused = (status: number, f: () => unknown) => assert.throws(f, (err: unknown) => { assert.equal((err as { status: number }).status, status, (err as Error).message); return true; });
-  return { ...h, act, item, price, nudge, refused };
+  return { ...h, act, back, item, price, nudge, refused };
 }
 
 // ── Prices ───────────────────────────────────────────────────────────────────
@@ -88,12 +90,30 @@ test("nothing changes until the new price is accepted, and accepting it can be u
   assert.deepEqual(stored(), before);
   // Only the price that was shown can be accepted.
   h.refused(409, () => h.act("accept_price", { id, amount_cents: 1300 }));
-  const { item } = h.act("accept_price", { id, amount_cents: 1299 });
+  const accepted = h.act("accept_price", { id, amount_cents: 1299 });
+  const { item } = accepted;
   assert.deepEqual([item!.amount_cents, item!.price, recurringList(h.db, TODAY).totals.monthly_cents], [1299, null, 1299]);
   h.refused(409, () => h.act("accept_price", { id, amount_cents: 1299 }));
-  h.act("undo", { id, of: "accept_price", amount_cents: 1000 });
+  // The old price is the one that was kept here. A request can't name one.
+  for (const more of [{ amount_cents: 1 }, { amount_cents: 1000 }, { of: "accept_price" }]) h.refused(400, () => h.act("undo", { id, receipt: accepted.receipt, ...more }));
+  assert.equal(h.item(id).amount_cents, 1299);
+  h.back(accepted);
   assert.deepEqual([h.item(id).amount_cents, h.price(id)], [1000, [1000, 1299]]);
-  h.refused(409, () => h.act("undo", { id, of: "accept_price", amount_cents: 1000 }));
+  assert.deepEqual(stored(), before);
+  h.refused(409, () => h.back(accepted));
+});
+
+test("a price typed by hand after a new one was accepted stays when that is undone late, even if it is the same", () => {
+  for (const typed of [1499, 1299]) {
+    const h = household();
+    h.monthly(3, 10, "Samplecast");
+    const { id } = h.act("confirm", { merchant: "samplecast" });
+    h.charge("2026-12-03", 12.99, "Samplecast");
+    const accepted = h.act("accept_price", { id, amount_cents: 1299 });
+    h.act("edit", { id, amount_cents: typed });
+    h.refused(409, () => h.back(accepted));
+    assert.equal(h.item(id).amount_cents, typed);
+  }
 });
 
 test("a price that was turned down is not asked about again, and a later one is", () => {
@@ -101,9 +121,9 @@ test("a price that was turned down is not asked about again, and a later one is"
   h.monthly(3, 10, "Samplecast");
   const { id } = h.act("confirm", { merchant: "samplecast" });
   h.charge("2026-12-03", 12.99, "Samplecast");
-  h.act("keep_price", { id, amount_cents: 1299 });
+  const kept = h.act("keep_price", { id, amount_cents: 1299 });
   assert.deepEqual([h.item(id).amount_cents, h.price(id)], [1000, null]);
-  h.act("undo", { id, of: "keep_price" });
+  h.back(kept);
   assert.deepEqual(h.price(id), [1000, 1299]);
   h.act("keep_price", { id, amount_cents: 1299 });
   h.charge("2027-01-03", 12.99, "Samplecast");
@@ -191,9 +211,9 @@ test("still using it is for good, snoozing is for three months, neither touches 
   const both = { kinds: ["unused", "duplicate"], months: 8, same_as: ["Chord"] };
   assert.deepEqual(h.nudge(id), both);
 
-  h.act("nudge_snooze", { id, kinds: both.kinds });
+  const snoozed = h.act("nudge_snooze", { id, kinds: both.kinds });
   assert.equal(h.nudge(id), null);
-  h.act("undo", { id, of: "nudge", kinds: both.kinds });
+  h.back(snoozed);
   assert.deepEqual(h.nudge(id), both);
   h.act("nudge_snooze", { id, kinds: both.kinds });
   for (const month of ["2026-12", "2027-01", "2027-02", "2027-03"]) h.charge(`${month}-03`, 10, "Demotune", "Music");
@@ -202,10 +222,12 @@ test("still using it is for good, snoozing is for three months, neither touches 
 
   h.act("nudge_still_using", { id, kinds: ["unused"] }, "2027-03-14");
   assert.deepEqual(h.nudge(id, "2027-03-14")?.kinds, ["duplicate"]);
-  h.act("nudge_still_using", { id, kinds: ["duplicate"] }, "2027-03-14");
+  const used = h.act("nudge_still_using", { id, kinds: ["duplicate"] }, "2027-03-14");
   for (const day of ["2027-03-14", "2027-04-01"]) assert.equal(h.nudge(id, day), null);
   h.refused(409, () => h.act("nudge_snooze", { id, kinds: ["unused"] }));
-  h.act("undo", { id, of: "nudge", kinds: ["unused", "duplicate"] }, "2027-03-14");
-  assert.deepEqual(h.nudge(id, "2027-03-14")?.kinds, both.kinds);
+  // An undo takes back the one answer it belongs to: the snooze is long past undoing, and "unused" stays answered.
+  h.refused(409, () => h.back(snoozed, "2027-03-14"));
+  h.back(used, "2027-03-14");
+  assert.deepEqual(h.nudge(id, "2027-03-14")?.kinds, ["duplicate"]);
   assert.deepEqual(row(), was);
 });

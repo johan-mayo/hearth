@@ -61,10 +61,10 @@ test("what is paused, cancelled or turned down is on neither, and comes back wit
   h.monthly(20, 12, "Samplecast");
   const listed = [["Samplecast", "2026-12-20", 1200]];
   const { id } = h.act("confirm", { merchant: "samplecast" });
-  for (const [action, back, rest] of [["pause", "resume", {}], ["cancel", "uncancel", {}], ["remove", "undo", { of: "remove", status: "active" }]] as const) {
-    h.act(action, { id });
+  for (const [action, back] of [["pause", "resume"], ["cancel", "uncancel"], ["remove", "undo"]] as const) {
+    const { receipt } = h.act(action, { id });
     assert.deepEqual([h.still(), h.coming(), h.month().spending.scheduled_cents], [[], [], 0], action);
-    h.act(back, { id, ...rest });
+    h.act(back, { id, ...(back === "undo" && { receipt }) });
     assert.deepEqual([h.still(), h.coming()], [listed, listed], back);
   }
   h.act("remove", { id });

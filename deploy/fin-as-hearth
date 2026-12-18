@@ -1,0 +1,14 @@
+#!/bin/sh
+# Sample: /usr/local/libexec/hearth/fin-as-hearth, root:root 0755. What sudo runs, as Hearth's user, for
+# /usr/local/bin/fin. Only root can change it, and only root can write to /usr/local/libexec and
+# /usr/local/libexec/hearth (both root:root 0755): otherwise someone could put another script in its place.
+#
+# The sudo rule names this file, not Node. Every argument goes to fin, after the script: none can reach Node
+# as an option. (A rule for "/usr/bin/node ... cli.ts *" would not hold: sudo matches the arguments as one
+# string, so "*" would also match an argument that ends with the script's name and is followed by "-e".)
+# fin refuses Node's options all the same, and refuses to run if Node was given any but the one below.
+set -eu
+umask 077
+cd / || exit 1
+exec /usr/bin/env -i FIN_DB=/var/lib/hearth/finance.db PATH=/usr/bin:/bin LANG=C.UTF-8 \
+  /usr/bin/node --disable-warning=ExperimentalWarning /opt/hearth/current/src/cli.ts "$@"

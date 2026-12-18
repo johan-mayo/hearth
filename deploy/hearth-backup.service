@@ -1,0 +1,33 @@
+# Sample: /etc/systemd/system/hearth-backup.service, root:root 0644. Run every day by hearth-backup.timer.
+# Limited as hearth.service is, with the same node, release and data paths.
+[Unit]
+Description=Back up Hearth's database
+
+[Service]
+Type=oneshot
+User=hearth
+Group=hearth
+UMask=0077
+WorkingDirectory=/
+# PATH is set so that pdftotext is /usr/bin's; tailscale is always called as /usr/bin/tailscale.
+Environment=FIN_DB=/var/lib/hearth/finance.db PATH=/usr/bin:/bin
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /opt/hearth/current/src/cli.ts backup
+NoNewPrivileges=yes
+# No capabilities, and no AmbientCapabilities= either.
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/hearth
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallFilter=@system-service
+MemoryMax=1G

@@ -71,10 +71,13 @@ export function useSettling(d: Overview, reload: () => void, undoId = UNDO_ID) {
   const needs = <T,>(body: unknown) => () => send<T>("POST", "api/needs", body);
   const owner = d.viewing ? { owner: d.viewing } : {};
 
-  const undoDeposits = ({ changed }: DepositsConfirmed) => void run(UNDO_ID, needs<DepositsUndone>({ action: "undo_confirm_deposits", changed }), ({ undone, kept }) => ({
-    text: [undone > 0 && `Undone. ${plural(undone, "deposit needs", "deposits need")} an answer again.`, kept > 0 && `${kept === 1 ? "1 was" : `${kept} were`} left alone, because the answer has been changed since.`].filter(Boolean).join(" "),
-    focus: undone > 0 ? CONFIRM_ID : undefined,
-  }));
+  const undoDeposits = ({ receipt, confirmed }: DepositsConfirmed) => void run(UNDO_ID, needs<DepositsUndone>({ action: "undo_confirm_deposits", receipt }), ({ undone }) => {
+    const kept = confirmed - undone;
+    return {
+      text: [undone > 0 && `Undone. ${plural(undone, "deposit needs", "deposits need")} an answer again.`, kept > 0 && `${kept === 1 ? "1 was" : `${kept} were`} left alone, because the answer has been changed since.`].filter(Boolean).join(" "),
+      focus: undone > 0 ? CONFIRM_ID : undefined,
+    };
+  });
   const confirmDeposits = (request: ConfirmRequest) => void run(CONFIRM_ID, needs<DepositsConfirmed>(request), (answer) => ({
     text: answer.confirmed === 0 ? "Nothing to confirm: these have already been answered."
       : `Confirmed ${plural(answer.confirmed, "deposit")} as income.${answer.skipped ? ` ${plural(answer.skipped, "other", "others")} had already been answered.` : ""}`,

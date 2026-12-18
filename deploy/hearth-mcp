@@ -1,0 +1,4 @@
+#!/bin/sh
+# Sample: /usr/local/bin/hearth-mcp, root:root 0755. The MCP server, run as Hearth's user, for the owner's
+# AI client: claude mcp add home-finance -- /usr/local/bin/hearth-mcp
+exec /usr/bin/sudo -n -u hearth -- /usr/local/libexec/hearth/mcp-as-hearth

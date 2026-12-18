@@ -2,40 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BATCH_FORMAT, decimalToCents, readBatch, scrubName } from "../src/batch.ts";
 
-const CHECKING = "acct-checking-0001";
-const CARD = "acct-card-0001";
-const PLAN = "acct-plan-0001";
-
-/** A small batch that is right in every respect; tests bend one thing at a time. */
-export function sampleBatch(change: (b: any) => void = () => {}) {
-  const b = {
-    format: BATCH_FORMAT, version: 1, batch_id: "0b0e6c1e-5a55-4c0e-9c57-1f6f4c1f0a01", source: "testfeed", created_at: "2026-12-10T10:00:00Z",
-    accounts: [
-      { source_account_id: CHECKING, institution: "Acme CU", name: "Example Checking ...4821", official_name: null, class: "cash", type: "depository", subtype: "checking", currency: "USD" },
-      { source_account_id: CARD, institution: "Acme CU", name: "Rewards Pixelcard", official_name: "Rewards Pixelcard x9917", class: "liability", type: "credit", subtype: "credit card", currency: "USD" },
-      { source_account_id: PLAN, institution: "Example Brokerage", name: "Sharebox Plan", official_name: null, class: "investment", type: "investment", subtype: "stock plan", currency: "USD" },
-    ],
-    balances: [
-      { source_account_id: CHECKING, as_of: "2026-12-09", current: "4120.5500", available: "4100.0000", currency: "USD" },
-      { source_account_id: CARD, as_of: "2026-12-09", current: "612.3400", available: "4387.6600", currency: "USD" },
-    ],
-    transactions: [
-      { source_txn_id: "t-001", source_account_id: CHECKING, date: "2026-12-01", amount: "-54.1200", currency: "USD", description: "PIXELBOX  MARKET #12", merchant_name: "Pixelbox Market", category: "FOOD_AND_DRINK", category_detail: "FOOD_AND_DRINK_GROCERIES", pending: false },
-      { source_txn_id: "t-002", source_account_id: CHECKING, date: "2026-12-05", amount: "2500.0000", currency: "USD", description: "PAYROLL NORTHWIND", merchant_name: null, category: "INCOME", category_detail: "INCOME_WAGES" },
-      { source_txn_id: "t-003", source_account_id: CARD, date: "2026-12-03", amount: "-19.99", currency: "USD", description: "STREAMCO", merchant_name: "StreamCo", category: "ENTERTAINMENT" },
-    ],
-    coverage: [
-      { source_account_id: CHECKING, kind: "transactions", date_from: "2026-11-10", date_to: "2026-12-09", complete: true },
-      { source_account_id: PLAN, kind: "holdings", date_from: "2026-12-09", date_to: "2026-12-09", complete: true },
-    ],
-    holdings: [
-      { source_account_id: PLAN, source_security_id: "sec-1", as_of: "2026-12-09", symbol: "nwnd", security_name: "Northwind Corp", security_type: "equity", quantity: "120.5000000000", price: "41.25000000", value: "4970.6250", cost_basis: null, currency: "USD" },
-      { source_account_id: PLAN, source_security_id: "sec-2", as_of: "2026-12-09", symbol: null, security_name: "Example Cash Sweep", security_type: "cash", quantity: "310.12", price: null, value: "310.1200", cost_basis: "310.12", currency: "USD" },
-    ],
-  };
-  change(b);
-  return JSON.stringify(b);
-}
+import { CARD, CHECKING, PLAN, sampleBatch } from "./helpers/samples.ts";
 
 const errorsOf = (text: string) => { const r = readBatch(text); return r.ok ? [] : r.errors; };
 
@@ -1460,4 +1427,155 @@ test("in the app: Needs you leads to Forget, which asks first, can be backed out
     await site?.close();
     db.close();
   }
+});
+
+// ---- Files given on standard input: how they reach fin when it runs as Hearth's user, who can't read the owner's
+
+import { symlinkSync } from "node:fs";
+import { MAX_BATCH_BYTES } from "../src/batch.ts";
+import { addToInbox } from "../src/sync.ts";
+
+/** fin, as typed, with `input` on standard input. */
+const finWith = (path: string, args: string[], input: string) =>
+  spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", "src/cli.ts", ...args], { env: { ...process.env, FIN_DB: path, FIN_INBOX: "" }, encoding: "utf8", input, maxBuffer: 64 << 20 });
+
+test("fin inbox add: a batch on standard input is checked, put in the inbox whole as 0600, and applied by fin sync", () => {
+  const db = household();
+  const path = db.location()!;
+  linkAll(db);
+  db.close();
+  const inbox = join(dir, "inbox");
+  rmSync(inbox, { recursive: true, force: true });
+  const batch = sampleBatch();
+
+  const dry = finWith(path, ["inbox", "add", "--dry-run"], batch);
+  assert.deepEqual([dry.status, dry.stderr], [0, ""]);
+  assert.match(dry.stdout, /^A usable batch: \d+ accounts?, \d+ transactions?\. Dry run: nothing added\.\n$/);
+  assert.equal(existsSync(inbox), false);
+
+  const added = finWith(path, ["inbox", "add"], batch);
+  assert.deepEqual([added.status, added.stderr], [0, ""]);
+  assert.match(added.stdout, /^Added to the inbox as added-\d{8}T\d{6}Z-[0-9a-f]{8}\.json: \d+ accounts?, \d+ transactions?\. Apply it with: fin sync\n$/);
+  const names = readdirSync(inbox);
+  assert.equal(names.length, 1);
+  assert.equal(statSync(inbox).mode & 0o777, 0o700);
+  assert.equal(statSync(join(inbox, names[0]!)).mode & 0o777, 0o600);
+  assert.equal(readFileSync(join(inbox, names[0]!), "utf8"), batch);
+  assert.doesNotMatch(added.stdout + dry.stdout, /Checking|Zebra|Sharebox|Pixel/i); // counts, not what is in it
+
+  const synced = finWith(path, ["sync"], "");
+  assert.equal(synced.status, 0, synced.stderr);
+  const after = openDb(path);
+  assert.ok(count(after, "transactions") > 0);
+  after.close();
+  assert.deepEqual(readdirSync(inbox).filter((n) => n.endsWith(".json")), []);
+});
+
+test("fin inbox add refuses what a sync would refuse, too much, arguments, and an inbox that isn't a folder of its own, and adds nothing", () => {
+  const db = household();
+  const path = db.location()!;
+  db.close();
+  const inbox = join(dir, "inbox");
+  rmSync(inbox, { recursive: true, force: true });
+  mkdirSync(inbox, { mode: 0o700 });
+  for (const bad of ["", "{ not json", "[]", sampleBatch((b) => { b.format = "something-else"; }), sampleBatch((b) => { b.transactions[0].amount = "1,000"; })]) {
+    const r = finWith(path, ["inbox", "add"], bad);
+    assert.equal(r.status, 1, bad.slice(0, 40));
+    assert.match(r.stderr, /Nothing was added/);
+  }
+  const big = finWith(path, ["inbox", "add"], " ".repeat(MAX_BATCH_BYTES + 1));
+  assert.equal(big.status, 1);
+  assert.match(big.stderr, /larger than 16 MB/);
+  for (const args of [["inbox", "add", "batch.json"], ["inbox", "add", "-"], ["inbox"], ["inbox", "list"]]) assert.equal(finWith(path, args, sampleBatch()).status, 1, args.join(" "));
+  assert.deepEqual(readdirSync(inbox), [], "nothing added, nothing half made");
+
+  rmSync(inbox, { recursive: true });
+  const elsewhere = mkdtempSync(join(dir, "elsewhere-"));
+  symlinkSync(elsewhere, inbox);
+  const linked = finWith(path, ["inbox", "add"], sampleBatch());
+  assert.equal(linked.status, 1);
+  assert.match(linked.stderr, /isn't a folder of its own/);
+  assert.deepEqual(readdirSync(elsewhere), []);
+  rmSync(inbox);
+});
+
+test("added to the inbox: 0600 whatever the umask, never over another file, and nothing left half made", () => {
+  const db = household();
+  const path = db.location()!;
+  db.close();
+  const inbox = join(dir, "inbox-umask");
+  const umask = process.umask(0);
+  try {
+    const one = addToInbox(sampleBatch(), inbox, new Date("2026-12-17T10:00:00Z"));
+    const two = addToInbox(sampleBatch(), inbox, new Date("2026-12-17T10:00:00Z"));
+    assert.notEqual(one.name, two.name);
+    assert.match(one.name, /^added-20261217T100000Z-[0-9a-f]{8}\.json$/);
+    for (const name of readdirSync(inbox)) assert.equal(statSync(join(inbox, name)).mode & 0o777, 0o600, name);
+    assert.equal(statSync(inbox).mode & 0o777, 0o700);
+    assert.deepEqual(readdirSync(inbox).sort(), [one.name, two.name].sort());
+  } finally {
+    process.umask(umask);
+  }
+  assert.throws(() => addToInbox(sampleBatch(), join(dir, "no-such-folder", "inbox")), /There is no database there yet/);
+  assert.throws(() => addToInbox(sampleBatch() + " ".repeat(MAX_BATCH_BYTES), inbox), /larger than 16 MB\. Send it as several batches\. Nothing was added/);
+  assert.equal(readdirSync(inbox).length, 2);
+  assert.ok(path);
+});
+
+test("fin import and fin category-map import take - for standard input, and it reads the same as the file", () => {
+  const csv = "Date,Description,Amount\n2026-11-02,Example Grocer,-42.10\n2026-11-03,Example Pay,1200.00\n";
+  const byFile = household(), byStdin = household();
+  const [fileDb, stdinDb] = [byFile.location()!, byStdin.location()!];
+  byFile.close(); byStdin.close();
+  const file = join(dir, "stdin.csv");
+  writeFileSync(file, csv);
+  const a = finWith(fileDb, ["import", "Checking", file], "");
+  const b = finWith(stdinDb, ["import", "Checking", "-"], csv);
+  assert.deepEqual([a.status, b.status], [0, 0], a.stderr + b.stderr);
+  assert.equal(b.stdout, a.stdout);
+  const rowsOf = (path: string) => { const db = openDb(path); try { return txns(db); } finally { db.close(); } };
+  assert.equal(rowsOf(stdinDb).length, 2);
+  assert.deepEqual(rowsOf(stdinDb), rowsOf(fileDb));
+  const tooBig = finWith(stdinDb, ["import", "Checking", "-"], "x".repeat(8 * 1024 * 1024 + 1));
+  assert.equal(tooBig.status, 1);
+  assert.match(tooBig.stderr, /larger than 8 MB\. Nothing was done/);
+  assert.equal(rowsOf(stdinDb).length, 2);
+
+  const mapped = finWith(stdinDb, ["category-map", "import", "-"], JSON.stringify({ PETS: "Example Pets" }));
+  assert.deepEqual([mapped.status, mapped.stderr], [0, ""]);
+  assert.match(mapped.stdout, /^1 mapping added, 0 already set here and kept\./);
+});
+
+import { utimesSync } from "node:fs";
+
+test("fin inbox add makes the inbox this user's alone again, writes all of a batch, and clears away only its own old leftovers", () => {
+  const db = household();
+  const path = db.location()!;
+  db.close();
+  const inbox = join(dir, "inbox-tidy");
+  rmSync(inbox, { recursive: true, force: true });
+  mkdirSync(inbox, { mode: 0o755 });
+  chmodSync(inbox, 0o755);
+  const hours = (n: number) => new Date(Date.now() - n * 3_600_000);
+  const plant = (name: string, age: number, how: "file" | "folder" | "link" = "file") => {
+    const at = join(inbox, name);
+    if (how === "folder") mkdirSync(at);
+    else if (how === "link") symlinkSync("/nonexistent", at);
+    else writeFileSync(at, "{ half");
+    if (how !== "link") utimesSync(at, hours(age), hours(age));
+  };
+  plant(".adding-0123456789ab.partial", 2);                    // stopped half way, long ago: goes
+  plant(".adding-ba9876543210.partial", 0.25);                 // may still be going: stays
+  plant(".adding-short.partial", 2);                           // not a name it makes: stays
+  plant("held.json.partial", 2);                               // not its own: stays
+  plant(".adding-aaaaaaaaaaaa.partial", 2, "folder");          // not a file: stays
+  plant(".adding-bbbbbbbbbbbb.partial", 2, "link");            // not a file: stays
+
+  // Text in more than one byte a character, so what is written is counted in bytes.
+  const text = sampleBatch((b) => { b.transactions[0].description = "Café ☕ Example Grocer"; });
+  const { name } = addToInbox(text, inbox);
+  assert.equal(statSync(inbox).mode & 0o777, 0o700);
+  assert.deepEqual(readFileSync(join(inbox, name)), Buffer.from(text, "utf8"));
+  assert.deepEqual(readdirSync(inbox).sort(), [".adding-aaaaaaaaaaaa.partial", ".adding-ba9876543210.partial", ".adding-bbbbbbbbbbbb.partial", ".adding-short.partial", "held.json.partial", name].sort());
+  assert.ok(path);
 });

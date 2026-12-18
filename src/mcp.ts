@@ -1,5 +1,6 @@
 // Read-only MCP server over the finance database. Speaks stdio, so stdout is the protocol:
 // never console.log here.
+import { refuseUnlessPlain } from "./guard.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -39,6 +40,8 @@ function dollars(value: unknown): unknown {
     ),
   );
 }
+
+refuseUnlessPlain("the MCP server", false);
 
 const server = new McpServer(
   { name: "home-finance", version: "0.1.0" },

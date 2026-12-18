@@ -26,11 +26,12 @@ export interface Page {
 
 const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
-export async function openPage(path: string): Promise<Page> {
+/** `names` are made-up host names that are to be found on this machine, for a test that serves something under them. Their certificates are the test's own, so none is checked then. */
+export async function openPage(path: string, names: string[] = []): Promise<Page> {
   const profile = mkdtempSync(join(tmpdir(), "hearth-browser-"));
   const browser = spawn(path, [
     "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run", "--disable-background-networking", "--disable-component-update", "--disable-sync",
-    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", `--user-data-dir=${profile}`, "--remote-debugging-port=0",
+    `--host-resolver-rules=${names.map((name) => `MAP ${name} 127.0.0.1, `).join("")}MAP * ~NOTFOUND, EXCLUDE 127.0.0.1`, ...(names.length ? ["--ignore-certificate-errors"] : []), `--user-data-dir=${profile}`, "--remote-debugging-port=0",
     // Chromium will not start as root with its sandbox on; the only pages it opens are this test's own.
     ...(process.getuid?.() === 0 ? ["--no-sandbox"] : []), "about:blank",
     // What it puts in the temporary folder goes in its profile instead, to be removed with it.

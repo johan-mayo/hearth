@@ -15,6 +15,35 @@ pnpm test
 `~/.local/share/home-finance/finance.db`, readable only by you, and outside this repo so
 it can't be committed by accident. Set `FIN_DB` to use a different file.
 
+### Backups
+
+`fin backup` copies the database into `backups/` beside it, with SQLite's `VACUUM INTO`, which is
+safe while the app runs. The copy is checked (SQLite's integrity check, the schema version, and the
+rows in every table against the database) before it gets its name, `hearth-<YYYYMMDDTHHMMSSZ>.db`,
+so a failed one never looks like a backup. Then older ones are deleted: the newest of each of the last
+7 days and of the last 4 weeks are kept. `fin backup --before`, for before an upgrade, makes one
+that is kept for 30 days. Only files with those names are ever deleted, and nothing when the new
+backup failed.
+
+While a backup is being copied and checked, nothing else can save a change, so that the copy and the
+check see the same rows. Reading goes on as usual. A change waits for the backup, for up to 5 seconds,
+and the backup waits up to 5 seconds to begin. That is a limit on waiting, not on the backup: on a large
+database a change that would have to wait longer fails with "database is locked" and changes nothing,
+and can be made again once the backup is done.
+
+Backups are **not encrypted**. Each is the whole household's data, 0600 in a 0700 folder, readable
+by anyone who has the file. If you copy them off this computer, encrypt them first, and consider
+full-disk encryption too.
+
+`fin backup drill <file>` restores one into a new temporary folder, opens it as the app would,
+prints how many rows each table has and nothing else, and deletes the folder. Do it once before
+relying on backups, and every few months after. The app shows a notice when the newest backup is
+more than 3 days old.
+
+A sample daily timer, for Hearth run as a system service by its own user, is in
+`deploy/hearth-backup.service` and `deploy/hearth-backup.timer`, limited as the service is: see
+[Hosting Hearth yourself](docs/self-hosting.md#running-hearth-as-a-service).
+
 ## Putting data in
 
 With nothing in the database, the web UI (see below) first asks who it is for: your name and
@@ -23,8 +52,10 @@ registered domestic partner, unmarried partner, dependent). Just yourself is a c
 and people can be added later from **Household** in the Settings menu (the gear beside the month). Every account then
 belongs to one of those people or, once there are two, is joint. With two or more people a
 switch at the top of the page shows everything together or only what is in one person's
-name; a one-person view leaves joint accounts out and says how much that is. The year of birth
-and the relationship are recorded for later tax work and are not used in any calculation yet.
+name; a one-person view leaves joint accounts out and says how much that is. The person switch
+changes what is shown. It isn't a permission: everyone who can open Hearth can see and change
+everything, whichever name is picked. The year of birth and the relationship are recorded for
+later tax work and are not used in any calculation yet.
 
 Next comes a list of account kinds: tick every account the household has, name them, say whose
 each is, and add them all at once. No numbers are needed at that point. You then get a checklist, grouped by institution, of what each account
@@ -268,6 +299,13 @@ made yet, every tool answers "schema behind, start Hearth" until Hearth has been
 claude mcp add home-finance -- node --disable-warning=ExperimentalWarning /absolute/path/to/src/mcp.ts
 ```
 
+With Hearth run as a service, by a user of its own, use `deploy/hearth-mcp` instead (see
+[Hosting Hearth yourself](docs/self-hosting.md#running-hearth-as-a-service)):
+
+```sh
+claude mcp add home-finance -- /usr/local/bin/hearth-mcp
+```
+
 Tools: `list_accounts`, `net_worth`, `net_worth_history`, `cashflow`, `list_transactions`,
 `spending_breakdown`, `portfolio_allocation`, `income_summary`, `sync_status`, `describe_schema`,
 `query` (read-only SQL).
@@ -359,6 +397,12 @@ Hearth guessed them with **Confirm deposits** on the Overview, which offers Undo
 changes a transaction: each is a row of its own, and undoing takes only that row away.
 `POST /api/needs` does both, for nothing but what is being asked about at that moment.
 
+**Undo**, there, on the Recurring list and for budgets, takes back the one change it belongs to.
+The server gives each change a random receipt and keeps what there was before; Undo says which
+change it means and sends the receipt, never an old amount or answer. It works once, and no
+longer once the same thing has been changed again, so an old tab or a second device can't undo
+what you have changed since.
+
 **Budgets**, with a tab of their own, are an amount a month for a
 category, for the whole household. Each is typed in and saved by you: Hearth can say what a
 category usually comes to (the middle of the last three whole months, rounded up to the
@@ -435,23 +479,52 @@ upload or a correction shows up at once.
 
 ### What the server will and will not answer
 
-The app has no login, so it is built to be reachable from this machine only:
+Hearth has no accounts and no passwords of its own. As it comes, nobody is asked to sign in, and only
+this machine can reach it. The one way to open it to other devices puts a sign-in in front: see
+[Hosting Hearth yourself](docs/self-hosting.md).
 
-- It listens on 127.0.0.1. Setting `HOST` to anything else is refused at start-up unless
-  `HEARTH_ALLOW_NON_LOOPBACK=1` is also set, and then it warns that anyone who can reach
-  the address can read and change everything.
+- It listens on 127.0.0.1. With `HOST` set to an address other devices can reach it won't start, and
+  no other setting changes that. Every setting is checked at start (`src/access.ts`): one that is
+  misspelled, empty or of no use stops it, and the message says which.
+- Every request passes one gate, `admit` in `src/gate.ts`, before anything is routed or read.
 - Every request, reads included, must be addressed to this machine by its own name
   (`127.0.0.1`, `localhost` or `[::1]`). Another site whose domain has been pointed at
   127.0.0.1 is refused. A request that changes something must also come from the page this
-  server served, going by its `Origin` and by what the browser reports in `Sec-Fetch-Site`. Both checks are one function, `admit` in `src/server.ts`, called in one
-  place before anything is routed: a login check would go there.
+  server served, going by its `Origin` and by what the browser reports in `Sec-Fetch-Site`. One that
+  came through a proxy is refused whatever it says.
+- With `HEARTH_AUTH=tailscale`, `HEARTH_ORIGIN` (the https address it is opened at) and
+  `HEARTH_ALLOWED_LOGINS`, there is a second entrance at `127.0.0.1:4788`, for Tailscale Serve on the
+  same machine to pass other devices on to. Nothing is answered there, the page included, without a
+  login on that list, which is taken from the one header Serve sets. Changes, and reads of the data,
+  must come from Hearth's own page at exactly that address. Everyone who is turned down gets the
+  same sentence and a closed connection, with none of what they sent read; the log says why, once an
+  hour at most, and names only a login that isn't on the list. A change to how bank sync runs or what
+  it is linked to has to say it was confirmed (the page asks first), and the log says only that a
+  bank sync setting was changed.
+- No other site is ever given permission to read an answer or to send more than a browser lets any
+  page send: no `Access-Control-*` header is sent, and `OPTIONS` is refused. Only `POST` and `PATCH`
+  change anything, and only as JSON.
+- Whose view is asked for (`owner` or `who` in a request) has no part in whether the request is
+  let in. It only narrows the answer, and anyone who can ask for one person's view can ask for
+  everyone's.
 - Every response carries a content security policy (scripts, styles and data from this
   server only, no framing) and the usual no-sniff, no-referrer and same-origin headers.
 - A malformed address or request gets a 400. A fault inside the server gets a plain 500
   with no detail. The log gets the kind of error and up to three places in the code it came
   from, as paths inside this repository, and never its message, which could hold a name, an
   amount or a line of a file.
-- A request has 30 seconds to arrive. One that is still not all there is ended within 5 seconds more.
+- A request's headers have 30 seconds to arrive, or 10 at the entrance for other devices. Then its
+  body has 30 seconds, and a file 120 seconds in all, as long as it never stops for 30. One that is
+  still not all there is ended. A body may be 64 KB, or 8 MB for a file, and one that says it is larger
+  is refused before any of it is read. One file comes in at a time, from either entrance: another
+  gets a 429 until it is in. A 413 or 429 closes the connection behind it, so the rest of what was
+  sent is never read. Files are read in memory and never saved, given back or logged.
+- Once it is listening, Hearth tries its own ports at this machine's other addresses (its home
+  network or tailnet address, say, read from `/proc/net`) and warns loudly if any of them answers there.
+- With `HEARTH_AUTH=tailscale`, Hearth also asks `/usr/bin/tailscale serve status` once at start, and warns
+  loudly if Funnel is on for any port, or if Serve passes requests anywhere but the second entrance
+  (the first, with no sign-in, above all). If it can't tell, it says so, and never that Funnel is off.
+  Neither check holds up the start.
 
 The MCP server reads through a handle that is opened read-only and set to query only. Tools
 that add things up return totals; individual transactions come only from `list_transactions`
@@ -465,6 +538,20 @@ the query is written; `ATTACH`, `PRAGMA`, several statements, anything that is n
 functions that load code or touch files are turned away before they reach the database. That check
 reads the query's text, so nothing rests on it alone: the copy has no room left for an attached
 database, and extension loading is off, so SQLite refuses both as well.
+
+## Hosting it yourself
+
+Hearth answers only your own computer, with no sign-in. Anything else needs one: without it, Hearth refuses
+to listen anywhere else, and no setting changes that.
+
+- **Local only:** the way it comes. Open `http://127.0.0.1:4780` on this computer.
+- **Private network**, for your phone and laptop too: Tailscale, with a sign-in and a list of who may come
+  in. Recommended.
+- **Public internet**, from any browser: planned, not available yet.
+
+[Hosting Hearth yourself](docs/self-hosting.md) covers all three, and running Hearth as a service: a release
+built from a tagged commit, as a user of its own, with samples in `deploy/`, and how to upgrade and go back.
+The person switch changes what is shown. It isn't a permission.
 
 ## Layout
 
@@ -494,12 +581,21 @@ database, and extension loading is off, so SQLite refuses both as well.
 | `src/home.ts` | What the Overview leads with: what needs you, unusual charges, who paid, bills coming up |
 | `src/budgets.ts` | Budgets: setting and removing them, how a month stands against them, what a category usually comes to |
 | `src/needs.ts` | What can be settled in one press and undone: confirming new deposits, marking an unusual charge as fine |
+| `src/as-one.ts` | A change made whole or not at all |
+| `src/access.ts` | Where Hearth listens and who may reach it: the settings, checked at start |
+| `src/gate.ts` | The gate every request passes, at the entrance for this machine and at the one for other devices |
+| `src/routes.ts` | The list of every address under `/api`, which the server and the test of the gate both go by |
+| `src/receipt.ts` | The receipts that undoing goes by: made at random, compared in constant time |
 | `src/fault.ts` | What the server's log says of a fault: the kind of error and where in the code, never its message |
 | `src/names.ts` | Merchant and account names as they are shown: without anything that may be part of an account number |
+| `src/guard.ts` | What stops `fin` and the MCP server from running Node with options of anyone else's choosing |
 | `src/server.ts` | Local web server: `/api` plus the built UI |
 | `src/setup.ts` | Checks and applies account setup and CSV imports sent from the UI |
 | `src/seed-demo.ts` | Sample household for the demo. Its businesses and banks all have plainly made-up names ("Example", "Sample", "Demo"), and should keep them |
 | `src/demo-path.ts` | Where the demo may be written, and what it may replace |
+| `docs/self-hosting.md` | The guide to hosting Hearth yourself |
+| `scripts/release.ts` | Builds a release from a tagged commit, installs it, and switches between releases |
+| `deploy/` | Samples for running Hearth as a system service by a user of its own |
 | `scripts/public-scan.ts` | `pnpm scan:public tree <dir>` or `history <dir>`: stops databases, bank files, images, unmarked fixtures and secrets from reaching the public repository |
 | `scripts/hooks/real-identifiers.mts` | The public repository's pre-push check against a private list of real names, kept outside every repository |
 | `.github/workflows/ci.yml` | What GitHub checks on a pull request: the scan above, gitleaks over the whole history, types, tests and the build |

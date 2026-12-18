@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import type { Server } from "node:http";
+import { type Server, request } from "node:http";
 import { connect as dial } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -277,7 +277,8 @@ test("a request has 30 seconds to arrive, and one that is past its time is ended
   const server = await startServer({ port: 0, dbPath: join(dir, "slow.db") });
   try {
     assert.equal((await fetch(`${server.url}/api/budgets`)).status, 200);
-    assert.deepEqual([seen!.requestTimeout, seen!.headersTimeout], [30_000, 30_000]);
+    // Node's limit is for the whole of a request, so it is as long as a file may take. Hearth times every other body itself (test/remote-uploads.test.ts).
+    assert.deepEqual([seen!.requestTimeout, seen!.headersTimeout], [120_000, 30_000]);
 
     // The same server with less patience, so that this does not take half a minute.
     seen!.requestTimeout = seen!.headersTimeout = 200;
@@ -314,4 +315,57 @@ test("every test that makes a temporary folder makes a private one, and removes 
     makers += made.length;
   }
   assert.ok(makers > 10);
+});
+
+// ---- Whose view is asked for is not who is asking
+
+test("owner and who have no part in whether a request is let in: they narrow the answer, and hide nothing", async () => {
+  const path = join(dir, "views.db");
+  const db = openDb(path);
+  for (const name of ["Alex", "Sam"]) addPerson(db, { name, birthYear: null, relationship: name === "Alex" ? "self" : "partner" });
+  const account = addAccount(db, { name: "Alex Savings", type: "savings", owner: "Alex" });
+  addAccount(db, { name: "Sam Savings", type: "savings", owner: "Sam" });
+  db.close();
+  const server = await startServer({ port: 0, dbPath: path });
+  const { host } = new URL(server.url);
+  const ask = (method: string, at: string, headers: Record<string, string>, body?: object) =>
+    new Promise<{ status: number; text: string }>((done, fail) => {
+      const req = request(`${server.url}${at}`, { method, headers: { host, ...(body && { "content-type": "application/json" }), ...headers } }, (res) => {
+        let text = "";
+        res.setEncoding("utf8").on("data", (c: string) => { text += c; }).on("end", () => done({ status: res.statusCode!, text }));
+      });
+      req.on("error", fail).end(body && JSON.stringify(body));
+    });
+  const READS = ["/", "/api/month", "/api/transactions", "/api/budgets", "/api/recurring", "/api/merchant", "/api/sync"];
+  const WRITES = ["/api/budgets", "/api/needs", "/api/recurring", "/api/merchant", "/api/paystub", "/api/sync", "/api/people", "/api/accounts", `/api/accounts/${account}/import`, `/api/accounts/${account}/positions`, `/api/accounts/${account}/vesting`];
+  // Nobody, each of the household, everyone by other names, and somebody who isn't there.
+  const NAMES = [undefined, "Alex", "Sam", "joint", "", "*", "Nobody"];
+  const named = (at: string, name?: string) => (name === undefined ? at : `${at}?owner=${encodeURIComponent(name)}&who=${encodeURIComponent(name)}`);
+  const sent = (name?: string) => (name === undefined ? {} : { owner: name, who: name });
+  try {
+    for (const name of NAMES) {
+      // What the gate refuses, it refuses in the same words whoever is named, and before the name is looked at.
+      for (const at of READS) {
+        const res = await ask("GET", named(at, name), { host: "evil.example" });
+        assert.deepEqual(res, await ask("GET", at, { host: "evil.example" }), `${at} ${name}`);
+        assert.equal(res.status, 403);
+      }
+      for (const at of WRITES) for (const from of [{ host: "evil.example" }, { origin: "https://evil.example" }, { "sec-fetch-site": "cross-site" }] as Record<string, string>[]) {
+        const res = await ask("POST", named(at, name), from, sent(name));
+        assert.deepEqual(res, await ask("POST", at, from, {}), `${at} ${name}`);
+        assert.equal(res.status, 403);
+      }
+      // And what it lets in, it lets in whoever is named. These say nothing that could be done, so nothing is.
+      for (const at of READS) assert.notEqual((await ask("GET", named(at, name), {})).status, 403, `${at} ${name}`);
+      for (const at of WRITES) assert.notEqual((await ask("POST", named(at, name), {}, sent(name))).status, 403, `${at} ${name}`);
+    }
+
+    // One person's view is narrower, and the rest is one request away, to look at and to change.
+    const accounts = async (query: string) => (JSON.parse((await ask("GET", `/api/month${query}`, {})).text) as { accounts: { name: string }[] }).accounts.map((a) => a.name).sort();
+    assert.deepEqual([await accounts("?owner=Sam"), await accounts("?owner=Alex"), await accounts("")], [["Sam Savings"], ["Alex Savings"], ["Alex Savings", "Sam Savings"]]);
+    assert.equal((await ask("PATCH", `/api/accounts/${account}?owner=Sam`, {}, { name: "Alex Cash" })).status, 200);
+    assert.deepEqual(await accounts(""), ["Alex Cash", "Sam Savings"]);
+  } finally {
+    await server.close();
+  }
 });

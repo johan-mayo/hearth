@@ -18,7 +18,8 @@ export async function openAsOf(migrations: number, dir: string): Promise<(path: 
   const older = source.replaceAll("MIGRATIONS.length", String(migrations));
   if (older === source) throw new Error("src/db.ts no longer counts its migrations the way this expects");
   const file = join(dir, `db-${migrations}.mts`);
-  writeFileSync(file, older);
+  // What it takes from beside it is still where it was.
+  writeFileSync(file, older.replace(/ from "\.\/([\w-]+\.ts)"/g, (_, name: string) => ` from ${JSON.stringify(new URL(`../../src/${name}`, import.meta.url).href)}`));
   return ((await import(pathToFileURL(file).href)) as { openDb: (path: string) => Db }).openDb;
 }
 

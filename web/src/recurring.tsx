@@ -34,6 +34,13 @@ export function useRenewals(d: Overview): { list: Renewals | null; failed: boole
 /** A day, with its year when it is far enough off for that to be in doubt: most of a year, either way. */
 const onDay = (date: string, today: string) => (Math.abs(Date.parse(date) - Date.parse(today)) < 300 * 86_400_000 ? dayMonth(date) : dayMonthYear(date));
 const change = (action: string, fields: object) => send<RenewalChange>("POST", "api/recurring", { action, ...fields });
+/** The way back from a change, if there is one: its receipt. What there was before is kept by the server, and never sent from here. */
+const backFrom = ({ id, receipt }: RenewalChange) => (receipt === null ? undefined : () => change("undo", { id, receipt }));
+/** The same, as the Undo beside what was said. */
+const undoOf = (at: ReturnType<typeof useSettling>, answer: RenewalChange, text = "Undone.") => {
+  const back = backFrom(answer);
+  return back && (() => void at.run(at.undoId, back, () => ({ text })));
+};
 
 // ── One item ─────────────────────────────────────────────────────────────────
 
@@ -63,10 +70,8 @@ const ItemRow = ({ i, d, today, onOpen }: { i: RenewalItem; d: Overview; today: 
 /** Goes by the new price of an item from now on, or leaves it at the old one. `button` is the one that was pressed, by its id. */
 export function settlePrice(at: ReturnType<typeof useSettling>, i: RenewalItem, action: "accept_price" | "keep_price", button: string) {
   const { was_cents, now_cents } = i.price!;
-  const [text, back] = action === "accept_price" ? [`${i.name} is ${moneyAuto(now_cents)} from now on.`, { amount_cents: was_cents }] : [`${i.name} stays at ${moneyAuto(was_cents)}.`, {}];
-  void at.run(button, () => change(action, { id: i.id, amount_cents: now_cents }), () => ({
-    text, undo: () => void at.run(at.undoId, () => change("undo", { id: i.id, of: action, ...back }), () => ({ text: "Undone." })),
-  }));
+  const text = action === "accept_price" ? `${i.name} is ${moneyAuto(now_cents)} from now on.` : `${i.name} stays at ${moneyAuto(was_cents)}.`;
+  void at.run(button, () => change(action, { id: i.id, amount_cents: now_cents }), (answer) => ({ text, undo: undoOf(at, answer) }));
 }
 
 /** Under an item whose latest charge was another price: what it was and is now, and which of the two to go by. */
@@ -88,9 +93,7 @@ function PriceNote({ i, at }: { i: RenewalItem; at: ReturnType<typeof useSettlin
 function NudgeNote({ i, at, onCancel }: { i: RenewalItem; at: ReturnType<typeof useSettling>; onCancel: () => void }) {
   const { kinds, months, same_as } = i.nudge!;
   const why = [kinds.includes("unused") && `charging for ${plural(months, "month")}`, kinds.includes("duplicate") && `same category as ${listed(same_as, 2)}`].filter(Boolean).join(", and ");
-  const answer = (action: "nudge_still_using" | "nudge_snooze", text: string) => void at.run(`${action}-${i.id}`, () => change(action, { id: i.id, kinds }), () => ({
-    text, undo: () => void at.run(at.undoId, () => change("undo", { id: i.id, of: "nudge", kinds }), () => ({ text: "Undone." })),
-  }));
+  const answer = (action: "nudge_still_using" | "nudge_snooze", text: string) => void at.run(`${action}-${i.id}`, () => change(action, { id: i.id, kinds }), (done) => ({ text, undo: undoOf(at, done) }));
   return (
     <div className="renewal-note">
       <p><b>Still using this?</b> {why.charAt(0).toUpperCase() + why.slice(1)}.</p>
@@ -145,9 +148,9 @@ const WHY = (s: RenewalSuggestion) =>
   s.why === "yearly" ? `charged ${plural(s.seen, "time")}, a year apart` : s.why === "seen_twice" ? "the same amount two months running" : `charged in ${plural(s.seen, "month")}`;
 
 function Suggestions({ list, d, at }: { list: Renewals; d: Overview; at: ReturnType<typeof useSettling> }) {
-  const answer = (s: RenewalSuggestion, action: "confirm" | "dismiss", button: string) => void at.run(button, () => change(action, { merchant: s.merchant }), ({ id }) => ({
+  const answer = (s: RenewalSuggestion, action: "confirm" | "dismiss", button: string) => void at.run(button, () => change(action, { merchant: s.merchant }), (done) => ({
     text: action === "confirm" ? `${s.name} is on the list, under ${SECTION_NAMES[s.section]}.` : `${s.name} won't be suggested again.`,
-    undo: () => void at.run(at.undoId, () => change("undo", { id, of: action }), () => ({ text: `Undone. ${s.name} is a suggestion again.` })),
+    undo: undoOf(at, done, `Undone. ${s.name} is a suggestion again.`),
   }));
   return (
     <section className="renewal-asks" aria-labelledby="renewal-asks">
@@ -201,14 +204,15 @@ export function RenewalSheet({ target, list, d, onClose, onDone }: { target: Ren
   const set = (key: keyof typeof was) => (e: { target: { value: string } }) => setForm({ ...form, [key]: e.target.value });
   const changed = (Object.keys(was) as (keyof typeof was)[]).filter((key) => form[key].trim() !== was[key]);
 
-  const submitting = (request: () => Promise<RenewalChange>, then: (answer: RenewalChange) => Parameters<typeof onDone>[0]) => {
+  /** Sends a change, and closes the form with what `then` says came of it and the way back. */
+  const submitting = (request: () => Promise<RenewalChange>, then: (answer: RenewalChange) => string) => {
     setBusy(true);
     setError(null);
-    request().then((answer) => onDone(then(answer)), (err: unknown) => { setError(sentence(err)); setBusy(false); });
+    request().then((answer) => onDone({ text: then(answer), back: backFrom(answer) }), (err: unknown) => { setError(sentence(err)); setBusy(false); });
   };
   /** What was typed into these fields, as the server takes it. */
-  const fields = (values: typeof was, keys: (keyof typeof was)[]) => Object.assign({}, ...keys.map((key) => {
-    const value = values[key].trim();
+  const fields = (keys: (keyof typeof was)[]) => Object.assign({}, ...keys.map((key) => {
+    const value = form[key].trim();
     if (key === "amount") return { amount_cents: toCents(value) };
     if (key === "next") return { next_charge_on: value || null };
     if (key === "account") return { account_id: value ? Number(value) : null };
@@ -220,21 +224,17 @@ export function RenewalSheet({ target, list, d, onClose, onDone }: { target: Ren
     e.preventDefault();
     let sent: Record<string, unknown>;
     try {
-      sent = fields(form, item ? changed : Object.keys(was) as (keyof typeof was)[]);
+      sent = fields(item ? changed : Object.keys(was) as (keyof typeof was)[]);
     } catch {
       return setError("That amount isn't a number. Type it like 12.99.");
     }
-    if (!item) return submitting(() => change("add", sent), ({ id, item: added }) => ({
-      text: `${added!.name} is on the list, under ${SECTION_NAMES[added!.section]}.`, back: () => change("remove", { id }),
-    }));
+    if (!item) return submitting(() => change("add", sent), ({ item: added }) => `${added!.name} is on the list, under ${SECTION_NAMES[added!.section]}.`);
     if (changed.length === 0) return onClose();
-    // Another rhythm moves the next day along with it, so going back on one puts back both.
-    const before = changed.includes("cadence") && !changed.includes("next") ? [...changed, "next" as const] : changed;
-    submitting(() => change("edit", { id: item.id, ...sent }), ({ item: now }) => ({ text: `${now!.name} is changed.`, back: () => change("edit", { id: item.id, ...fields(was, before) }) }));
+    submitting(() => change("edit", { id: item.id, ...sent }), ({ item: now }) => `${now!.name} is changed.`);
   };
 
   const other: Section = item?.section === "bill" ? "subscription" : "bill";
-  const act = (action: string, rest: object, text: string, back?: [string, object]) => submitting(() => change(action, { id: item!.id, ...rest }), () => ({ text, back: back && (() => change(back[0], { id: item!.id, ...back[1] })) }));
+  const act = (action: string, rest: object, text: string) => submitting(() => change(action, { id: item!.id, ...rest }), () => text);
   const account = list.accounts.find((a) => String(a.id) === form.account);
   // An account that is closed since stays selectable, so opening the form never changes it by itself.
   const accounts = item?.account && !list.accounts.some((a) => a.id === item.account!.id) ? [...list.accounts, { ...item.account, owner: "" }] : list.accounts;
@@ -275,13 +275,13 @@ export function RenewalSheet({ target, list, d, onClose, onDone }: { target: Ren
       {item && (
         <section className="renewal-does" aria-label={`What to do with ${item.name}`}>
           <div className="look-actions">
-            <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("move", { section: other }, `${item.name} is under ${SECTION_NAMES[other]} now.`, ["move", { section: item.section }])}>Move to {SECTION_NAMES[other]}</button>
-            {item.status === "active" && <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("pause", {}, `${item.name} is paused, and out of the totals.`, ["resume", {}])}>Pause</button>}
-            {item.status === "paused" && <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("resume", {}, `${item.name} is active again.`, ["pause", {}])}>Resume</button>}
+            <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("move", { section: other }, `${item.name} is under ${SECTION_NAMES[other]} now.`)}>Move to {SECTION_NAMES[other]}</button>
+            {item.status === "active" && <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("pause", {}, `${item.name} is paused, and out of the totals.`)}>Pause</button>}
+            {item.status === "paused" && <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("resume", {}, `${item.name} is active again.`)}>Resume</button>}
             {item.status === "cancelled"
               ? <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("uncancel", {}, `${item.name} is active again.`)}>Not cancelled after all</button>
-              : <button ref={cancel} type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("cancel", {}, `${item.name} is marked as cancelled, and out of the totals.`, ["uncancel", { status: item.status }])}>Mark as cancelled</button>}
-            <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => (item.origin === "manual" ? setRemoving(true) : act("remove", {}, `${item.name} is off the list, and won't be suggested again.`, ["undo", { of: "remove", status: item.status }]))}>Remove</button>
+              : <button ref={cancel} type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => act("cancel", {}, `${item.name} is marked as cancelled, and out of the totals.`)}>Mark as cancelled</button>}
+            <button type="button" className="btn small" disabled={busy || changed.length > 0} onClick={() => (item.origin === "manual" ? setRemoving(true) : act("remove", {}, `${item.name} is off the list, and won't be suggested again.`))}>Remove</button>
           </div>
           <p className="effect">{changed.length > 0 ? "Save or cancel what you changed above first." : "These change this list only. To stop being charged, cancel with the company itself."}</p>
         </section>

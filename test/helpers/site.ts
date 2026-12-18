@@ -12,12 +12,14 @@ import { startServer } from "../../src/server.ts";
 const WEB = resolve(import.meta.dirname, "../../web");
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
 
+/** Builds the page into `to`. Two test files may build at once: Vite's lock against that is for builds that share a folder, and each of these has its own. */
+export const buildPage = (to: string, web = WEB): void => void execFileSync(process.execPath, [join(web, "node_modules/vite/bin/vite.js"), "build", "--outDir", to, "--emptyOutDir", "--bypass-lock", "--logLevel", "error"], { cwd: web, stdio: ["ignore", "ignore", "inherit"] });
+
 export async function openSite(dbPath: string, web = WEB, writes = false): Promise<{ url: string; close: () => Promise<void> }> {
   const built = mkdtempSync(join(tmpdir(), "hearth-site-"));
   let api: Awaited<ReturnType<typeof startServer>>;
   try {
-    // Two test files may build at once. Vite's lock against that is for builds that share a folder, and each of these has its own.
-    execFileSync(process.execPath, [join(web, "node_modules/vite/bin/vite.js"), "build", "--outDir", built, "--emptyOutDir", "--bypass-lock", "--logLevel", "error"], { cwd: web, stdio: ["ignore", "ignore", "inherit"] });
+    buildPage(built, web);
     api = await startServer({ port: 0, dbPath });
   } catch (err) {
     rmSync(built, { recursive: true, force: true });

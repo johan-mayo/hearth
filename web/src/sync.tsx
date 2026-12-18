@@ -48,7 +48,7 @@ export function useBankSync(onChanged: () => void) {
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", look); };
   }, [check]);
 
-  /** A change to how sync is set, a review settled, or an account linked; then a fresh look. */
+  /** A change to how sync is set, a review settled, or an account linked; then a fresh look. A setting is only sent once it was asked about, and says so (`confirmed`). */
   const change = useCallback((body: unknown) => send("POST", "api/sync", body).then(() => { check(); onChanged(); }), [check, onChanged]);
   return { state, last, busy, error, apply: () => run({ apply: true }), change, clearLast: () => setLast(null) };
 }
@@ -153,24 +153,32 @@ function LinkAccount({ u, d, sync, onForgot }: { u: SyncState["unlinked"][number
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
+  const [linking, setLinking] = useState(false);
   // Answered with "Keep it": the keyboard goes back to the button that asked.
   const [kept, setKept] = useState(false);
-  const question = useId();
+  const question = useId(), linkQuestion = useId();
+  const linkTo = to === NEW ? `a new ${label(u.suggested_type).toLowerCase()} account` : u.candidates.find((c) => String(c.id) === to)?.name ?? "that account";
   const forget = () => {
     setBusy(true);
     setError(null);
-    sync.change({ forget: { source: u.source, source_account_id: u.source_account_id } }).then(onForgot, (err: Error) => { setError(err.message); setBusy(false); });
+    sync.change({ forget: { source: u.source, source_account_id: u.source_account_id }, confirmed: true }).then(onForgot, (err: Error) => { setError(err.message); setBusy(false); });
   };
   const link = () => {
     setBusy(true);
     setError(null);
     const which = to === NEW ? { new_account: { ...(owner && { owner }) } } : { account_id: Number(to) };
-    sync.change({ link: { source: u.source, source_account_id: u.source_account_id, ...which } }).catch((err: Error) => { setError(err.message); setBusy(false); });
+    sync.change({ link: { source: u.source, source_account_id: u.source_account_id, ...which }, confirmed: true }).catch((err: Error) => { setError(err.message); setBusy(false); setLinking(false); });
   };
   return (
     <div className="sync-item">
       <p><b>{feedName(u)}</b> <small>{u.kind} · from {u.source}</small></p>
-      {asking ? (
+      {linking ? (
+        <div className="sync-ask" role="alertdialog" aria-labelledby={linkQuestion}>
+          <p id={linkQuestion}>Link {feedName(u)} to {linkTo}? Bank sync then adds what the feed has for it, from the batches already applied as well.</p>
+          <button type="button" className="btn small" autoFocus disabled={busy} onClick={() => setLinking(false)}>Not now</button>
+          <button type="button" className="btn small primary" disabled={busy} onClick={link}>{busy ? "Linking…" : "Link it"}</button>
+        </div>
+      ) : asking ? (
         <div className="sync-ask" role="alertdialog" aria-labelledby={question}>
           <p id={question}>Forget this old feed account? Its transactions stay.</p>
           <button type="button" className="btn small" autoFocus disabled={busy} onClick={() => { setAsking(false); setKept(true); setError(null); }}>Keep it</button>
@@ -193,7 +201,7 @@ function LinkAccount({ u, d, sync, onForgot }: { u: SyncState["unlinked"][number
             </Field>
           )}
           <span className="stub-actions">
-            <button type="button" className="btn small primary" disabled={busy || (to === NEW && mustChoose && !owner)} onClick={link}>{busy ? "Linking…" : "Link"}</button>
+            <button type="button" className="btn small primary" disabled={busy || (to === NEW && mustChoose && !owner)} onClick={() => setLinking(true)}>Link</button>
             <button type="button" className="btn small quiet" autoFocus={kept} disabled={busy} onClick={() => setAsking(true)}>Forget<span className="sr"> {feedName(u)}</span></button>
           </span>
         </div>
@@ -208,19 +216,30 @@ export function SyncSheet({ sync, d, onClose }: { sync: BankSync; d: Overview; o
   const { state, busy } = sync;
   const [error, setError] = useState<string | null>(null);
   const [forgot, setForgot] = useState<{ name: string } | null>(null); // an object, so that two of one name are two answers
+  // How sync runs is asked about before it is changed.
+  const [askingMode, setAskingMode] = useState<SyncState["mode"] | null>(null);
+  const modeQuestion = useId();
   const note = useRef<HTMLDivElement>(null);
   // The row that was answered is about to go, so the keyboard moves to what came of it.
   useEffect(() => { if (forgot) note.current?.focus(); }, [forgot]);
   if (!state) return null;
   const change = (body: unknown) => { setError(null); sync.change(body).catch((err: Error) => setError(err.message)); };
   const { pending } = state;
+  const MODES = { manual: "only when you press Sync now", on_open: "automatically, each time Hearth opens and whenever a batch arrives while it is open" };
   return (
     <Sheet wide title="Bank sync" onClose={onClose}>
       <div className="form">
         <fieldset className="choices">
           <legend>When new batches arrive</legend>
-          <label className="check"><input type="radio" name="sync-mode" checked={state.mode === "manual"} onChange={() => change({ mode: "manual" })} /> <span><b>Ask me first</b> — show what is waiting and apply it when I press Sync now.</span></label>
-          <label className="check"><input type="radio" name="sync-mode" checked={state.mode === "on_open"} onChange={() => change({ mode: "on_open" })} /> <span><b>Apply automatically</b> — apply whatever is waiting each time Hearth opens, and whatever arrives while it is open.</span></label>
+          <label className="check"><input type="radio" name="sync-mode" checked={(askingMode ?? state.mode) === "manual"} onChange={() => setAskingMode("manual")} /> <span><b>Ask me first</b> — show what is waiting and apply it when I press Sync now.</span></label>
+          <label className="check"><input type="radio" name="sync-mode" checked={(askingMode ?? state.mode) === "on_open"} onChange={() => setAskingMode("on_open")} /> <span><b>Apply automatically</b> — apply whatever is waiting each time Hearth opens, and whatever arrives while it is open.</span></label>
+          {askingMode && askingMode !== state.mode && (
+            <div className="sync-ask" role="alertdialog" aria-labelledby={modeQuestion}>
+              <p id={modeQuestion}>Apply new batches {MODES[askingMode]}?</p>
+              <button type="button" className="btn small" autoFocus onClick={() => setAskingMode(null)}>Keep it as it is</button>
+              <button type="button" className="btn small primary" onClick={() => { setAskingMode(null); change({ mode: askingMode, confirmed: true }); }}>Change it</button>
+            </div>
+          )}
           <p className="muted sheet-note">Either way a sync only adds. A transaction the feed has changed or no longer lists is put up for review below and is never overwritten or removed.</p>
         </fieldset>
 

@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { after, test } from "node:test";
 import { openDb, openReadOnly } from "../src/db.ts";
 import { DEMO_MARKER } from "../src/demo-path.ts";
 import { addIncomeEvent } from "../src/ledger.ts";
 import { today } from "../src/money.ts";
-import { readPayStub, redact } from "../src/paystub.ts";
+import { pdfText, readPayStub, redact } from "../src/paystub.ts";
 import { startServer } from "../src/server.ts";
 import { addMonths } from "../src/spending.ts";
+import { pdf } from "./helpers/samples.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "home-finance-paystub-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -110,26 +111,6 @@ test("Social Security and account numbers are taken out of a stub's text; money 
   assert.equal(clean.removed, 4);
 });
 
-/** A one-page PDF with each given line of text at its own position, the way a stub prints a label and its figures. */
-function pdf(rows: [number, number, string][]): Buffer {
-  const text = rows.map(([x, y, s]) => `BT /F1 10 Tf ${x} ${y} Td (${s.replace(/[()\\]/g, "\\$&")}) Tj ET`).join("\n");
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-    `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
-    "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
-  ];
-  let out = "%PDF-1.4\n";
-  const offsets = objects.map((o, i) => {
-    const at = out.length;
-    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
-    return at;
-  });
-  const xref = out.length;
-  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return Buffer.from(out, "latin1");
-}
 const hasPdfToText = (() => { try { execFileSync("pdftotext", ["-v"], { stdio: "ignore" }); return true; } catch { return false; } })();
 
 test("each paycheck asks for its own pay stub, and a stub replaces that one deposit", async () => {
@@ -422,5 +403,110 @@ test("only a pay stub is removed or tied as one: income entered by hand is refus
     assert.deepEqual(events(), [...byHand, vest]);
   } finally {
     server.close();
+  }
+});
+
+/** Runs `inside` with a stand-in for pdftotext first on the PATH: a shell script, given the folder its PID is written to. */
+async function withPdfToText<T>(script: string, inside: (pidAt: string) => Promise<T>): Promise<T> {
+  const bin = mkdtempSync(join(dir, "bin-"));
+  const pidAt = join(bin, "pid");
+  writeFileSync(join(bin, "pdftotext"), `#!/bin/sh\necho $$ > '${pidAt}'\n${script}\n`);
+  chmodSync(join(bin, "pdftotext"), 0o700);
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${path ?? ""}`;
+  try {
+    return await inside(pidAt);
+  } finally {
+    process.env.PATH = path;
+  }
+}
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const PDF = Buffer.from("%PDF-1.4 a pay stub").toString("base64");
+
+test("Hearth answers everyone else while pdftotext reads a stub, and one that hangs is killed outright after 15 seconds", async () => {
+  const server = await startServer({ port: 0, dbPath: join(dir, "slow.db") });
+  const stub = async () => {
+    const res = await fetch(`${server.url}/api/paystub`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ file: PDF }) });
+    return { status: res.status, body: (await res.json()) as Record<string, any> };
+  };
+  // Asks for the month every quarter second until `until` settles, and gives the longest any answer took.
+  const meanwhile = async (until: Promise<unknown>) => {
+    let done = false, longest = 0, asked = 0;
+    void until.finally(() => { done = true; });
+    while (!done) {
+      const at = performance.now();
+      assert.equal((await fetch(`${server.url}/api/month`)).status, 200);
+      longest = Math.max(longest, performance.now() - at);
+      asked++;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return { longest, asked };
+  };
+
+  try {
+    // Slow but sound: two seconds, then the text. The month is answered all the while, and the stub is read.
+    await withPdfToText("cat > /dev/null; sleep 2; printf '  Gross Pay     4,400.00\\n  Net Pay     2,900.00\\n'", async () => {
+      const read = stub();
+      const others = await meanwhile(read);
+      const { status, body } = await read;
+      assert.deepEqual([status, body.cents], [200, { gross: 440000, net: 290000 }]);
+      assert.ok(others.asked >= 5 && others.longest < 1000, JSON.stringify(others));
+    });
+
+    // One that never ends, and pays no heed to being asked to stop: it is killed after 15 seconds, the stub gets an
+    // answer it can show, and no one else waited on it.
+    await withPdfToText("trap '' TERM\nexec sleep 300", async (pidAt) => {
+      const at = performance.now();
+      const read = stub();
+      const others = await meanwhile(read);
+      const { status, body } = await read;
+      const took = performance.now() - at;
+      assert.deepEqual([status, body.error], [400, "That PDF couldn't be read. Type the figures in instead."]);
+      assert.ok(took > 14_500 && took < 18_000, `took ${took} ms`);
+      assert.ok(others.asked >= 40 && others.longest < 1000, JSON.stringify(others));
+      const pid = Number(readFileSync(pidAt, "utf8"));
+      assert.ok(pid > 0 && !alive(pid), `pdftotext ${pid} is still running`);
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test("one that leaves something of its own holding the pipe open is still given up on at 15 seconds", async () => {
+  // The sleep it leaves behind holds its output open. Node closes its end when it kills pdftotext, and Hearth gives up
+  // at 16 seconds by itself should that ever not happen.
+  await withPdfToText("sleep 300 &\necho $! > \"$(dirname \"$0\")/left\"\nwait", async (pidAt) => {
+    const at = performance.now();
+    try {
+      await assert.rejects(pdfText(Buffer.from(PDF, "base64")), { message: "That PDF couldn't be read. Type the figures in instead" });
+      const took = performance.now() - at;
+      assert.ok(took > 14_500 && took < 16_500, `took ${took} ms`);
+      assert.ok(!alive(Number(readFileSync(pidAt, "utf8"))));
+    } finally {
+      const left = Number(readFileSync(join(pidAt, "..", "left"), "utf8"));
+      if (left > 0 && alive(left)) process.kill(left, "SIGKILL");
+    }
+  });
+});
+
+test("pdftotext that says too much, or reads none of the file, is stopped and the stub gets a message it can show", async () => {
+  // Past 4 MB of text it is killed, and nothing it said is kept.
+  await withPdfToText("exec head -c 5000000 /dev/zero", async (pidAt) => {
+    await assert.rejects(pdfText(Buffer.from(PDF, "base64")), { message: "That PDF couldn't be read. Type the figures in instead" });
+    assert.ok(!alive(Number(readFileSync(pidAt, "utf8"))));
+  });
+  // One that leaves without reading a large file: the rest of the file has nowhere to go, and that is no crash.
+  const large = Buffer.concat([Buffer.from("%PDF-1.4 "), Buffer.alloc(4 * 1024 * 1024, 32)]);
+  await withPdfToText("exit 1", async () => {
+    await assert.rejects(pdfText(large), { message: "That PDF couldn't be read. Type the figures in instead" });
+  });
+  await withPdfToText("printf 'Net Pay 1.00'", async () => assert.equal(await pdfText(large), "Net Pay 1.00"));
+  // Not on the PATH at all.
+  const path = process.env.PATH;
+  process.env.PATH = join(dir, "nowhere");
+  try {
+    await assert.rejects(pdfText(large), /needs the pdftotext tool/);
+  } finally {
+    process.env.PATH = path;
   }
 });

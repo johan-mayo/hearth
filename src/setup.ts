@@ -18,10 +18,13 @@ export class RequestError extends Error {
   status: number;
   /** Sent beside the message, for the page to act on. Never anything that was sent here. */
   details: Record<string, unknown> | undefined;
-  constructor(status: number, message: string, details?: Record<string, unknown>) {
+  /** The connection is closed once this is answered: what is left of the request may still be on the way. */
+  hangUp: boolean;
+  constructor(status: number, message: string, details?: Record<string, unknown>, hangUp = false) {
     super(message);
     this.status = status;
     this.details = details;
+    this.hangUp = hangUp;
   }
 }
 
@@ -617,11 +620,11 @@ const STUB_LABELS: Record<StubField | StubExtra, string> = {
 };
 
 /** What a stub's PDF says, with the ID and account numbers taken out, for the form to show. */
-function readStubFile(body: Body, depositCents?: number) {
+async function readStubFile(body: Body, depositCents?: number) {
   if (typeof body.file !== "string" || !body.file) throw new RequestError(400, "Choose the pay stub's PDF.");
   let text: string;
   try {
-    text = pdfText(Buffer.from(body.file, "base64"));
+    text = await pdfText(Buffer.from(body.file, "base64"));
   } catch (err) {
     throw new RequestError(400, `${(err as Error).message}.`);
   }
@@ -749,22 +752,18 @@ export function payStub(db: Db, body: Body) {
     }
     return { removed: true };
   }
-  // A stub with no deposit: read its PDF, or record it against its employer to wait for the paycheck.
+  // A stub with no deposit: its PDF is read by `previewPayStub`, or it is recorded against its employer to wait for the paycheck.
   if (body.transaction_id === undefined) {
-    if (body.commit !== true) return readStubFile(body);
+    if (body.commit !== true) throw new RequestError(400, "Choose the pay stub's PDF.");
     const source = stubStream(db, body);
     return { source, committed: true, id: recordStub(db, source, body, null) };
   }
-  const deposit = db
-    .prepare("SELECT t.id, t.posted_on, t.amount_cents, t.description FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ? AND t.amount_cents > 0 AND a.class = 'asset'")
-    .get(Number.isInteger(body.transaction_id) ? (body.transaction_id as number) : -1) as { id: number; posted_on: string; amount_cents: number; description: string } | undefined;
-  if (!deposit) throw new RequestError(404, "That deposit is no longer on record.");
+  const deposit = depositFor(db, body);
   if (body.skip !== undefined) {
     setStubSkip(db, deposit.id, body.skip === true);
     return { skipped: body.skip === true };
   }
-  const source = sourceMatcher(db).match(merchantKey(deposit.description));
-  if (!source) throw new RequestError(400, "Say which income stream this deposit belongs to first.");
+  const source = streamOf(db, deposit);
   // A stub saved earlier turns out to be this deposit's: the two become one, and the stub stops standing for the whole month.
   if (body.tie !== undefined) {
     const event = db.prepare("SELECT source_id FROM income_events WHERE id = ?").get(Number.isInteger(body.tie) ? (body.tie as number) : -1) as { source_id: number } | undefined;
@@ -777,10 +776,38 @@ export function payStub(db: Db, body: Body) {
     }
     return { tied: true };
   }
+  stubless(db, deposit);
+  if (body.commit !== true) throw new RequestError(400, "Choose the pay stub's PDF.");
+  return { deposit, source: { id: source.id, name: source.name }, committed: true, id: recordStub(db, source, body, deposit) };
+}
+
+const depositFor = (db: Db, body: Body) => {
+  const deposit = db
+    .prepare("SELECT t.id, t.posted_on, t.amount_cents, t.description FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ? AND t.amount_cents > 0 AND a.class = 'asset'")
+    .get(Number.isInteger(body.transaction_id) ? (body.transaction_id as number) : -1) as { id: number; posted_on: string; amount_cents: number; description: string } | undefined;
+  if (!deposit) throw new RequestError(404, "That deposit is no longer on record.");
+  return deposit;
+};
+const streamOf = (db: Db, deposit: { description: string }) => {
+  const source = sourceMatcher(db).match(merchantKey(deposit.description));
+  if (!source) throw new RequestError(400, "Say which income stream this deposit belongs to first.");
+  return source;
+};
+const stubless = (db: Db, deposit: { id: number }) => {
   if (db.prepare("SELECT 1 FROM income_events WHERE transaction_id = ?").get(deposit.id)) throw new RequestError(409, "This deposit already has a pay stub. Remove it first to replace it.");
-  const about = { deposit, source: { id: source.id, name: source.name } };
-  if (body.commit !== true) return { ...about, ...readStubFile(body, deposit.amount_cents) };
-  return { ...about, committed: true, id: recordStub(db, source, body, deposit) };
+};
+
+/**
+ * POST /api/paystub with a `file` and no `commit`: what the PDF says, for the form, and for which deposit if one is named.
+ * It only reads, and it waits for pdftotext without holding anything up.
+ */
+export async function previewPayStub(db: Db, body: Body) {
+  if (["contribution", "remove", "skip", "tie"].some((k) => body[k] !== undefined)) throw new RequestError(400, "Send the pay stub's PDF by itself.");
+  if (body.transaction_id === undefined) return readStubFile(body);
+  const deposit = depositFor(db, body);
+  const source = streamOf(db, deposit);
+  stubless(db, deposit);
+  return { deposit, source: { id: source.id, name: source.name }, ...(await readStubFile(body, deposit.amount_cents)) };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -874,8 +901,14 @@ function summary(results: SyncResult[]) {
  * keeping the transaction as it is); `link` (tie a feed account to an account here, or to a new
  * one made for it, then go back over the batches already put away for what they held for it);
  * `forget` (take a feed account that is no longer used, and is not linked, off the list).
+ *
+ * Each but `dismiss` can say `confirmed: true`, that the page asked first. With `mustConfirm`, as for a request from
+ * another device, the change is refused without it.
  */
-export function changeSync(db: Db, body: Body, inbox: string) {
+export function changeSync(db: Db, sent: Body, inbox: string, mustConfirm = false) {
+  const { confirmed, ...body } = sent;
+  if (confirmed !== undefined && (confirmed !== true || body.dismiss !== undefined)) throw new RequestError(400, "That request has a field this doesn't take.");
+  if (mustConfirm && confirmed !== true && body.dismiss === undefined) throw new RequestError(400, "Confirm this change to bank sync first. Nothing was changed.");
   if (body.mode !== undefined) {
     onlyFields(body, ["mode"]);
     if (!SYNC_MODES.includes(body.mode as SyncMode)) throw new RequestError(400, "Bank sync is either manual or on_open.");

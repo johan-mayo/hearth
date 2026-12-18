@@ -1,0 +1,11 @@
+# Sample: /etc/systemd/system/hearth-backup.timer, root:root 0644. Then: systemctl enable --now hearth-backup.timer
+[Unit]
+Description=Back up Hearth's database every day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -110,6 +110,9 @@ export function addPerson(db: Db, p: PersonDetails): number {
   return Number(db.prepare("INSERT INTO people (name, birth_year, relationship) VALUES (?, ?, ?)").run(p.name, p.birthYear, p.relationship).lastInsertRowid);
 }
 
+/** What an undo on the Recurring list would put back can name the person too, and nobody is to come back under a name that is gone. */
+const forgetRecurringUndos = (db: Db): void => { db.prepare("DELETE FROM recurring_undos").run(); };
+
 /** Owners are recorded by name, so a new name is carried over to everything the person owns. */
 export function updatePerson(db: Db, id: number, p: PersonDetails): void {
   const current = db.prepare("SELECT name FROM people WHERE id = ?").get(id) as { name: string } | undefined;
@@ -119,6 +122,7 @@ export function updatePerson(db: Db, id: number, p: PersonDetails): void {
     db.prepare("UPDATE accounts SET owner = ? WHERE owner = ? COLLATE NOCASE").run(p.name, current.name);
     db.prepare("UPDATE income_sources SET owner = ? WHERE owner = ? COLLATE NOCASE").run(p.name, current.name);
     db.prepare("UPDATE recurring_items SET owner = ? WHERE owner = ? COLLATE NOCASE").run(p.name, current.name);
+    forgetRecurringUndos(db);
   }
 }
 
@@ -130,6 +134,7 @@ export function removePerson(db: Db, id: number): void {
   if (owns.n > 0) throw new Error(`${person.name} still has accounts or income on record. Give those to someone else first.`);
   // A recurring item said to be theirs goes back to whoever owns the account that pays it.
   db.prepare("UPDATE recurring_items SET owner = NULL, owner_set = 0 WHERE owner = ? COLLATE NOCASE").run(person.name);
+  forgetRecurringUndos(db);
   db.prepare("DELETE FROM people WHERE id = ?").run(id);
 }
 
@@ -316,14 +321,20 @@ export function clearRecurringOverride(db: Db, merchant: string): void {
   db.prepare("DELETE FROM recurring_overrides WHERE merchant = ?").run(merchant);
 }
 
-/** Says what deposits from a payer are: recurring income, a one-off, or not income. Null goes back to inferring it. */
-export function setIncomeOverride(db: Db, payer: string, kind: string | null): void {
+/**
+ * Says what deposits from a payer are: recurring income, a one-off, or not income. Null goes back to inferring it.
+ * Nothing else writes income_overrides (test/receipt.test.ts looks), so no answer changes without its receipt going.
+ */
+export function setIncomeOverride(db: Db, payer: string, kind: string | null, receipt?: string): void {
+  if (kind !== null && kind !== "recurring" && kind !== "one_off" && kind !== "not_income") throw new Error('Kind must be "recurring", "one_off", or "not_income"');
+  // Whatever could undo the answer that was there is used up, or cannot undo this one, even if it says the same.
+  db.prepare("DELETE FROM income_override_receipts WHERE payer = ?").run(payer);
   if (kind === null) {
     db.prepare("DELETE FROM income_overrides WHERE payer = ?").run(payer);
     return;
   }
-  if (kind !== "recurring" && kind !== "one_off" && kind !== "not_income") throw new Error('Kind must be "recurring", "one_off", or "not_income"');
   db.prepare("INSERT INTO income_overrides (payer, kind) VALUES (?, ?) ON CONFLICT (payer) DO UPDATE SET kind = excluded.kind").run(payer, kind);
+  if (receipt !== undefined) db.prepare("INSERT INTO income_override_receipts (payer, receipt) VALUES (?, ?)").run(payer, receipt);
 }
 
 /** Changes what kind of income a stream is: W-2 pay, 1099 work, a business, or something else. */

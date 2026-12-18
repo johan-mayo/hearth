@@ -172,8 +172,8 @@ test("every table and column that is not listed is refused, one added later incl
     for (const { name } of columnsOf(table)) if (!listed.includes(name)) { left.push(`${table}.${name}`); asks.push(`SELECT ${name} FROM ${table}`); }
   }
   assert.deepEqual(left.sort(), [
-    "account_links", "accounts.notes", "feed_accounts", "feed_category_map", "feed_securities", "forgotten_feed_accounts", "import_profiles", "income_events.notes", "income_sources.notes", "payer_tags",
-    "recurring_items.charged_through", "recurring_items.created_at", "recurring_items.updated_at", "recurring_nudges", "settings", "setup_skips", "source_accounts", "stub_skips", "sync_reviews", "sync_runs", "tax_payments.notes", "transactions.dedupe_key", "transactions.notes", "transactions.paid_by", "transactions.source_txn_id",
+    "account_links", "accounts.notes", "budget_undos", "feed_accounts", "feed_category_map", "feed_securities", "forgotten_feed_accounts", "import_profiles", "income_events.notes", "income_override_receipts", "income_sources.notes", "payer_tags",
+    "recurring_items.charged_through", "recurring_items.created_at", "recurring_items.updated_at", "recurring_nudges", "recurring_undos", "settings", "setup_skips", "source_accounts", "stub_skips", "sync_reviews", "sync_runs", "tax_payments.notes", "transactions.dedupe_key", "transactions.notes", "transactions.paid_by", "transactions.source_txn_id",
   ]);
   for (const sql of asks) await refused(sql);
   // "*" is what is listed, and no more.

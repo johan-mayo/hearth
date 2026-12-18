@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { crc32, deflateRawSync } from "node:zlib";
+import { AccessRefused } from "../src/access.ts";
 import { openReadOnly } from "../src/db.ts";
 import { today } from "../src/money.ts";
 import { openDb } from "../src/db.ts";
@@ -697,22 +698,20 @@ test("every request passes one gate: only this machine's own address is answered
   }
 });
 
-test("the server will not listen beyond this machine unless told to in so many words", async () => {
+test("the server will not listen beyond this machine without a sign-in, and HEARTH_ALLOW_NON_LOOPBACK=1 alone never starts it", async () => {
   const saved = process.env.HEARTH_ALLOW_NON_LOOPBACK;
-  delete process.env.HEARTH_ALLOW_NON_LOOPBACK;
+  const at = join(dir, "bind.db");
+  const start = (host?: string) => startServer({ port: 0, host, dbPath: at });
   try {
-    for (const host of ["0.0.0.0", "::", "192.168.1.20", "example.com"]) {
-      assert.throws(() => startServer({ port: 0, host, dbPath: join(dir, "bind.db") }), /Refusing to listen on .*HEARTH_ALLOW_NON_LOOPBACK=1/, host);
+    for (const value of [undefined, "1", "true", "0", ""]) {
+      if (value === undefined) delete process.env.HEARTH_ALLOW_NON_LOOPBACK; else process.env.HEARTH_ALLOW_NON_LOOPBACK = value;
+      for (const host of ["0.0.0.0", "::", "192.168.1.20", "example.com"]) assert.throws(() => start(host), AccessRefused, `${host}, ${value}`);
+      if (value !== undefined) for (const host of [undefined, "127.0.0.1"]) assert.throws(() => start(host), /HEARTH_ALLOW_NON_LOOPBACK/, value);
     }
-    process.env.HEARTH_ALLOW_NON_LOOPBACK = "true"; // only the exact value counts
-    assert.throws(() => startServer({ port: 0, host: "0.0.0.0", dbPath: join(dir, "bind.db") }), /Refusing to listen/);
-    for (const host of ["127.0.0.1", "localhost"]) (await startServer({ port: 0, host, dbPath: join(dir, "bind.db") })).close();
+    assert.ok(!existsSync(at)); // it is settled before anything is opened
+    delete process.env.HEARTH_ALLOW_NON_LOOPBACK;
+    for (const host of [undefined, "127.0.0.1", "localhost"]) (await start(host)).close();
   } finally {
     if (saved === undefined) delete process.env.HEARTH_ALLOW_NON_LOOPBACK; else process.env.HEARTH_ALLOW_NON_LOOPBACK = saved;
   }
 });
-
-// Waiting on a login. When one exists, the override alone must stop being enough: listening
-// beyond this machine without the login switched on has to be refused at start-up. See the
-// TODO(auth) beside the check in src/server.ts.
-test.todo("with a login available, HEARTH_ALLOW_NON_LOOPBACK=1 still refuses to start unless the login is switched on");

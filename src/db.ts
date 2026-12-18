@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { notUndone } from "./as-one.ts";
 
 export type Db = DatabaseSync;
 
@@ -394,11 +395,61 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (source, source_account_id)
   );
   `,
+  `
+  -- What an undo has to bring to take back a change, kept beside what it changed: see src/receipt.ts. An
+  -- answer with no row here was given by hand, or has been changed since, and no undo can touch it.
+  CREATE TABLE income_override_receipts (
+    payer   TEXT PRIMARY KEY REFERENCES income_overrides(payer) ON DELETE CASCADE,
+    receipt TEXT NOT NULL    -- the same one for every answer given in one press
+  );
+
+  -- The last change to an item on the Recurring list, and what there was before it: undoing puts that back,
+  -- and takes none of it from the request.
+  CREATE TABLE recurring_undos (
+    item_id INTEGER PRIMARY KEY REFERENCES recurring_items(id) ON DELETE CASCADE,
+    receipt TEXT NOT NULL,
+    was     TEXT NOT NULL,   -- JSON: the rows of recurring_items and recurring_nudges that the change replaced
+    became  TEXT NOT NULL    -- JSON: the item's own rows as the change left them. If they are not that now, it is too late to undo
+  );
+  `,
+  `
+  -- The last change to a category's budget, and the row of budgets there was before it, or nulls if there was
+  -- none. It is tied to no row of budgets, because removing a budget can be undone as well. Only the latest few
+  -- are kept (src/budgets.ts). What the change left there is kept too: if it is not that now, it is too late to undo.
+  CREATE TABLE budget_undos (
+    category             TEXT PRIMARY KEY COLLATE NOCASE,
+    receipt              TEXT NOT NULL,
+    was_category         TEXT,
+    was_monthly_cents    INTEGER,
+    was_set_at           TEXT,
+    became_category      TEXT,
+    became_monthly_cents INTEGER,
+    became_set_at        TEXT
+  );
+  `,
 ];
+
+/** The schema version this Hearth makes: how many migrations it knows. It opens no database with a higher one. */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/** A database changed by a later release, which this one doesn't understand. Hearth won't start on it. */
+export class SchemaNewer extends Error {
+  readonly version: number;
+  constructor(version: number) {
+    super(`This database has schema version ${version}, and this Hearth knows only up to ${SCHEMA_VERSION}: a later release changed it. Nothing was changed. Run that release, or put back the backup made before it (docs/self-hosting.md, "Upgrading, and going back").`);
+    this.version = version;
+  }
+}
+
+/** Throws unless the database is one this Hearth knows, or older. Before anything else reads or changes it. */
+function notNewer(db: Db): void {
+  const { user_version } = db.prepare("PRAGMA user_version").get() as { user_version: number };
+  if (user_version > SCHEMA_VERSION) throw new SchemaNewer(user_version);
+}
 
 function migrate(db: Db): void {
   const { user_version } = db.prepare("PRAGMA user_version").get() as { user_version: number };
-  for (let v = user_version; v < MIGRATIONS.length; v++) {
+  for (let v = user_version; v < SCHEMA_VERSION; v++) {
     db.exec("BEGIN");
     try {
       db.exec(MIGRATIONS[v]!);
@@ -411,13 +462,30 @@ function migrate(db: Db): void {
   }
 }
 
+/** Columns that were added to a migration before it was released. A database made by a version in between has the number of migrations and not the column. */
+const ADDED_LATE = [["recurring_undos", "became"], ["budget_undos", "became_set_at"]] as const;
+function checkWhole(db: Db): void {
+  for (const [table, column] of ADDED_LATE) {
+    const columns = (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
+    if (columns.length > 0 && !columns.includes(column)) throw new Error(`This database was made by an unfinished version of Hearth: ${table} has no ${column}. Nothing was changed. Use a copy from before that version.`);
+  }
+}
+
 /** Opens (creating and migrating if needed) the read-write database. Owner-only permissions. */
 export function openDb(path = dbPath()): Db {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path, { allowExtension: false });
-  chmodSync(path, 0o600);
   db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
-  migrate(db);
+  try {
+    // Both checks before anything is done to the file, its mode included: a refused open changes nothing.
+    notNewer(db);
+    checkWhole(db); // before anything is added to it
+    chmodSync(path, 0o600);
+    migrate(db);
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   return db;
 }
 
@@ -439,7 +507,8 @@ export function openCurrent(path = dbPath()): Db {
   if (!existsSync(path)) throw new Error("no database yet, start Hearth");
   const db = openReadOnly(path);
   try {
-    if ((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < MIGRATIONS.length) throw new Error("schema behind, start Hearth");
+    notNewer(db);
+    if ((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version < SCHEMA_VERSION) throw new Error("schema behind, start Hearth");
     return db;
   } catch (err) {
     db.close();
@@ -454,7 +523,7 @@ export function inTransaction<T>(db: Db, fn: () => T): T {
     db.exec("COMMIT");
     return result;
   } catch (err) {
-    db.exec("ROLLBACK");
+    try { db.exec("ROLLBACK"); } catch { notUndone(db); } // the first error is the one to hear about
     throw err;
   }
 }

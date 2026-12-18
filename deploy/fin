@@ -1,0 +1,6 @@
+#!/bin/sh
+# Sample: /usr/local/bin/fin, root:root 0755. The owner's `fin`, run as Hearth's user.
+#
+# This file only saves typing: it runs as the owner, with the owner's own rights. What keeps Hearth's user
+# safe is the sudo rule (hearth.sudoers), which lets the owner run fin-as-hearth and nothing else.
+exec /usr/bin/sudo -n -u hearth -- /usr/local/libexec/hearth/fin-as-hearth "$@"

@@ -15,6 +15,7 @@ import { today } from "../src/money.ts";
 import { changeNeeds } from "../src/needs.ts";
 import { monthOverview } from "../src/overview.ts";
 import { startServer } from "../src/server.ts";
+import { changeMerchant } from "../src/setup.ts";
 import { addMonths } from "../src/spending.ts";
 import { DEMO_TODAY, seedDemo } from "./helpers/demo.ts";
 import { copyInto, everything, openAsOf, schema, version } from "./helpers/older.ts";
@@ -105,30 +106,35 @@ test("confirming files each deposit as it was guessed, and undoing asks about th
   assert.deepEqual(need.write, { action: "confirm_deposits", month: MONTH, payers: PAYERS });
 
   const answer = h.act({ ...need.write as object });
-  assert.deepEqual(answer, { confirmed: 2, skipped: 0, changed: CONFIRMED });
+  assert.deepEqual([answer.confirmed, answer.skipped], [2, 0]);
+  assert.match(answer.receipt, /^[\w-]{43}$/);
   assert.deepEqual(h.answers(), CONFIRMED);
   assert.equal(row(h.home(), "deposits"), undefined);
   assert.equal(monthOverview(h.db, MONTH, TODAY).money_in.questions, 0);
   // The answers are all that changed, and the money is counted as it was.
-  assert.deepEqual({ ...everything(h.db), income_overrides: [] }, { ...rows, income_overrides: [] });
+  const { income_overrides, income_override_receipts, ...others } = everything(h.db);
+  assert.deepEqual(others, Object.fromEntries(Object.entries(rows).filter(([table]) => !/^income_override/.test(table))));
+  assert.deepEqual([income_overrides!.length, income_override_receipts!.length], [2, 2]);
   assert.equal(monthOverview(h.db, MONTH, TODAY).money_in.total_cents, 244000);
 
-  assert.deepEqual(h.act({ action: "undo_confirm_deposits", changed: answer.changed }), { undone: 2, kept: 0 });
+  assert.deepEqual(h.act({ action: "undo_confirm_deposits", receipt: answer.receipt }), { undone: 2 });
   assert.deepEqual(h.home(), before);
   assert.deepEqual(everything(h.db), rows);
 });
 
 test("only what is still being asked about is confirmed: a second press, an answer given since, and a name nobody asked about are passed over", () => {
   const h = household();
-  assert.deepEqual(h.act({ action: "confirm_deposits", month: MONTH, payers: [PAYERS[0], PAYERS[0]] }), { confirmed: 1, skipped: 0, changed: [CONFIRMED[0]] });
-  assert.deepEqual(h.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS }), { confirmed: 1, skipped: 1, changed: [CONFIRMED[1]] });
-  assert.deepEqual(h.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS }), { confirmed: 0, skipped: 2, changed: [] });
+  const counts = ({ confirmed, skipped, receipt }: any) => { assert.equal(receipt !== null, confirmed > 0); return [confirmed, skipped]; };
+  assert.deepEqual(counts(h.act({ action: "confirm_deposits", month: MONTH, payers: [PAYERS[0], PAYERS[0]] })), [1, 0]);
+  assert.deepEqual(h.answers(), [CONFIRMED[0]]);
+  assert.deepEqual(counts(h.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS })), [1, 1]);
+  assert.deepEqual(h.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS }), { confirmed: 0, skipped: 2, receipt: null });
   assert.deepEqual(h.answers(), CONFIRMED);
 
   // Somebody's own answer is never written over, whatever is sent.
   const own = household();
   setIncomeOverride(own.db, PAYERS[0]!, "not_income");
-  assert.deepEqual(own.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS }), { confirmed: 1, skipped: 1, changed: [CONFIRMED[1]] });
+  assert.deepEqual(counts(own.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS })), [1, 1]);
   assert.deepEqual(own.answers(), [{ payer: PAYERS[0], kind: "not_income" }, CONFIRMED[1]]);
 
   // Not asked about: never seen, seen before, a merchant, what the bank filed as a transfer, or the right name in the wrong month.
@@ -137,8 +143,8 @@ test("only what is still being asked about is confirmed: a second press, an answ
   other.post(`${MONTH}-05`, 365000, "Employer A Payroll");
   other.post(`${MONTH}-06`, 50000, "From Savings", "Transfer");
   const none = everything(other.db);
-  assert.deepEqual(other.act({ action: "confirm_deposits", month: MONTH, payers: ["nobody", "employer a payroll", "sample bistro", "from savings", "Example Studio", "__proto__"] }), { confirmed: 0, skipped: 6, changed: [] });
-  assert.deepEqual(other.act({ action: "confirm_deposits", month: "2026-11", payers: PAYERS }), { confirmed: 0, skipped: 2, changed: [] });
+  assert.deepEqual(other.act({ action: "confirm_deposits", month: MONTH, payers: ["nobody", "employer a payroll", "sample bistro", "from savings", "Example Studio", "__proto__"] }), { confirmed: 0, skipped: 6, receipt: null });
+  assert.deepEqual(other.act({ action: "confirm_deposits", month: "2026-11", payers: PAYERS }), { confirmed: 0, skipped: 2, receipt: null });
   assert.deepEqual(everything(other.db), none);
 });
 
@@ -146,18 +152,56 @@ test("in the first month on record nothing is asked about, so nothing can be con
   const db = openDb(join(dir, "first.db"));
   const id = addAccount(db, { name: "Checking", type: "checking" });
   db.prepare("INSERT INTO transactions (account_id, posted_on, amount_cents, description, dedupe_key) VALUES (?, '2026-12-04', 180000, 'Example Studio', 'a')").run(id);
-  assert.deepEqual(changeNeeds(db, { action: "confirm_deposits", month: MONTH, payers: [PAYERS[0]] }, TODAY), { confirmed: 0, skipped: 1, changed: [] });
+  assert.deepEqual(changeNeeds(db, { action: "confirm_deposits", month: MONTH, payers: [PAYERS[0]] }, TODAY), { confirmed: 0, skipped: 1, receipt: null });
   assert.deepEqual(everything(db, ["income_overrides"]), { income_overrides: [] });
 });
 
 test("undoing leaves an answer that has been changed since, and takes back nothing else", () => {
   const h = household();
-  const { changed } = h.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS });
+  const undo = { action: "undo_confirm_deposits", receipt: h.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS }).receipt };
   setIncomeOverride(h.db, PAYERS[0]!, "recurring"); // by hand, in between
-  assert.deepEqual(h.act({ action: "undo_confirm_deposits", changed }), { undone: 1, kept: 1 });
+  assert.deepEqual(h.act(undo), { undone: 1 });
   assert.deepEqual(h.answers(), [{ payer: PAYERS[0], kind: "recurring" }]);
-  assert.deepEqual(h.act({ action: "undo_confirm_deposits", changed }), { undone: 0, kept: 2 }); // twice is no more than once
+  assert.deepEqual(h.act(undo), { undone: 0 }); // twice is no more than once
   assert.deepEqual(h.answers(), [{ payer: PAYERS[0], kind: "recurring" }]);
+});
+
+test("an answer given by hand is never undone, even when it says just what was confirmed", () => {
+  const h = household();
+  const confirm = () => h.act({ action: "confirm_deposits", month: MONTH, payers: PAYERS });
+  const undo = (receipt: unknown) => h.act({ action: "undo_confirm_deposits", receipt }).undone;
+  // Typed first, so nothing that was confirmed covers it.
+  setIncomeOverride(h.db, PAYERS[0]!, "one_off");
+  const one = confirm();
+  assert.equal(one.confirmed, 1);
+  // Typed over, on the merchant's own form, as the same kind that was confirmed.
+  changeMerchant(h.db, { key: PAYERS[1], flow: "in", kind: "recurring" });
+  assert.deepEqual([undo(one.receipt), h.answers()], [0, CONFIRMED]);
+  // Nor by a receipt that was made up, is nearly right, or is from another press.
+  h.post(`${MONTH}-06`, 5000, "Example Weaving");
+  const two = h.act({ action: "confirm_deposits", month: MONTH, payers: ["example weaving"] });
+  const nearly = `${two.receipt.startsWith("A") ? "B" : "A"}${two.receipt.slice(1)}`;
+  for (const receipt of ["A".repeat(43), nearly, one.receipt]) assert.equal(undo(receipt), 0);
+  assert.equal(h.answers().length, 3);
+  assert.deepEqual([undo(two.receipt), h.answers()], [1, CONFIRMED]);
+  // Confirmed, undone and confirmed again: the first receipt is not good for the second.
+  const three = h.act({ action: "confirm_deposits", month: MONTH, payers: ["example weaving"] });
+  assert.deepEqual([undo(two.receipt), undo(three.receipt)], [0, 1]);
+});
+
+test("the receipts are added empty to an earlier database, and an answer from before them can't be undone", async () => {
+  const path = join(dir, "v16.db");
+  const before = (await openAsOf(16, dir))(path);
+  assert.ok(!schema(before).some((t) => /receipt|undos/.test(t.name)));
+  copyInto(before, seedDemo(after));
+  before.prepare("INSERT INTO income_overrides (payer, kind) VALUES (?, 'one_off')").run(PAYERS[0]!);
+  const was = everything(before);
+  before.close();
+  const now = openDb(path);
+  assert.deepEqual(everything(now), { ...was, income_override_receipts: [], recurring_undos: [], budget_undos: [] });
+  assert.deepEqual(changeNeeds(now, { action: "undo_confirm_deposits", receipt: "A".repeat(43) }, TODAY), { undone: 0 });
+  assert.deepEqual(everything(now, ["income_overrides"]).income_overrides, was.income_overrides);
+  now.close();
 });
 
 test("more deposits than one press can take, or a name too long for it, are answered one at a time", () => {
@@ -230,7 +274,7 @@ test("pressed in one person's view, it settles only what is theirs", () => {
   h.act({ action: "unack_charge", transaction_id: alex, owner: "Alex" });
   assert.deepEqual(h.acks(), [sam]);
   // The joint account's deposits are not Alex's to answer from here, nor Alex's Sam's.
-  assert.deepEqual(h.act({ action: "confirm_deposits", month: MONTH, payers: [...PAYERS, "alex tutoring"], owner: "Sam" }), { confirmed: 0, skipped: 3, changed: [] });
+  assert.deepEqual(h.act({ action: "confirm_deposits", month: MONTH, payers: [...PAYERS, "alex tutoring"], owner: "Sam" }), { confirmed: 0, skipped: 3, receipt: null });
   assert.equal(h.act({ action: "confirm_deposits", month: MONTH, payers: [...PAYERS, "alex tutoring"], owner: "Alex" }).confirmed, 1);
   for (const owner of ["Mallory", "joint", ""]) assert.throws(() => h.act({ action: "ack_charge", transaction_id: joint, owner }), { status: 404, message: "No one by that name is in the household." });
 });
@@ -268,9 +312,11 @@ test("POST /api/needs: the same gate as every change, four actions and nothing e
     assert.deepEqual(both.map((r) => r.status), [200, 200]);
     assert.deepEqual(both.map((r) => r.body.confirmed).sort(), [0, 2]);
     const done = both.find((r) => r.body.confirmed)!.body;
-    assert.deepEqual(Object.keys(done), ["confirmed", "skipped", "changed"]);
+    assert.deepEqual(Object.keys(done), ["confirmed", "skipped", "receipt"]);
     assert.ok(!(await home()).needs.some((x) => x.id === "deposits"));
-    assert.deepEqual(await post({ action: "undo_confirm_deposits", changed: done.changed }), { status: 200, body: { undone: 2, kept: 0 } });
+    assert.ok(!(await raw("GET", `/api/month/${month}`, { host: own.host })).body.includes(done.receipt)); // in that one answer, and in nothing that is read
+    assert.deepEqual(await post({ action: "undo_confirm_deposits", receipt: done.receipt }), { status: 200, body: { undone: 2 } });
+    assert.deepEqual(await post({ action: "undo_confirm_deposits", receipt: done.receipt }), { status: 200, body: { undone: 0 } });
     assert.deepEqual(await post({ action: "ack_charge", transaction_id: charge }), { status: 200, body: { transaction_id: charge, acked: true } });
     assert.deepEqual((await home()).checked.map((c) => c.transaction_id), [charge]);
     assert.deepEqual(await post({ action: "unack_charge", transaction_id: charge }), { status: 200, body: { transaction_id: charge, acked: false } });
@@ -283,12 +329,12 @@ test("POST /api/needs: the same gate as every change, four actions and nothing e
     const said = new Set<string>();
     const refused: [unknown, number][] = [
       [{}, 400], [{ action: MARK }, 400], [{ action: "constructor" }, 400], [{ action: "__proto__" }, 400], [{ action: ["ack_charge"], transaction_id: charge }, 400], [{ action: null }, 400], [{ action: "delete", transaction_id: charge }, 400],
-      [{ ...ok, [MARK]: 1 }, 400], [{ ...ok, kind: "recurring" }, 400], [{ ...ok, transaction_id: charge }, 400], [{ action: "ack_charge", transaction_id: charge, note: MARK }, 400], [{ action: "undo_confirm_deposits", changed: CONFIRMED, month }, 400],
+      [{ ...ok, [MARK]: 1 }, 400], [{ ...ok, kind: "recurring" }, 400], [{ ...ok, transaction_id: charge }, 400], [{ action: "ack_charge", transaction_id: charge, note: MARK }, 400], [{ action: "undo_confirm_deposits", receipt: done.receipt, month }, 400],
       [{ ...ok, month: MARK }, 400], [{ ...ok, month: "2026-13" }, 400], [{ ...ok, month: 202612 }, 400], [{ action: "confirm_deposits", payers: PAYERS }, 400],
       [{ ...ok, payers: many }, 400], [{ ...ok, payers: [] }, 400], [{ ...ok, payers: MARK }, 400], [{ ...ok, payers: [1] }, 400], [{ ...ok, payers: [PAYERS[0], null] }, 400], [{ ...ok, payers: [""] }, 400], [{ ...ok, payers: [MARK + "x".repeat(CONFIRM_MAX_KEY)] }, 400], [{ ...ok, payers: { 0: PAYERS[0], length: 1 } }, 400], [{ action: "confirm_deposits", month }, 400],
       [{ ...ok, owner: MARK }, 404], [{ ...ok, owner: 5 }, 400], [{ ...ok, owner: null }, 400],
-      [{ action: "undo_confirm_deposits" }, 400], [{ action: "undo_confirm_deposits", changed: [] }, 400], [{ action: "undo_confirm_deposits", changed: many.map((payer) => ({ payer, kind: "one_off" })) }, 400], [{ action: "undo_confirm_deposits", changed: [{ payer: MARK, kind: "not_income" }] }, 400],
-      [{ action: "undo_confirm_deposits", changed: [{ payer: MARK, kind: MARK }] }, 400], [{ action: "undo_confirm_deposits", changed: [{ payer: MARK }] }, 400], [{ action: "undo_confirm_deposits", changed: [{ payer: MARK, kind: "one_off", extra: 1 }] }, 400], [{ action: "undo_confirm_deposits", changed: [MARK] }, 400], [{ action: "undo_confirm_deposits", changed: [null] }, 400],
+      ...[undefined, null, "", 5, MARK, [done.receipt], { receipt: done.receipt }, done.receipt.slice(1), `${done.receipt}${MARK}`].map((receipt): [unknown, number] => [{ action: "undo_confirm_deposits", receipt }, 400]),
+      [{ action: "undo_confirm_deposits", changed: CONFIRMED }, 400], [{ action: "undo_confirm_deposits", receipt: done.receipt, changed: CONFIRMED }, 400],
       ...["ack_charge", "unack_charge"].flatMap((action): [unknown, number][] => [[{ action }, 400], ...[String(charge), 0, -1, 1.5, 1e300, null, true, [charge], { id: charge }, `${charge} OR 1=1`].map((transaction_id): [unknown, number] => [{ action, transaction_id }, 400]), [{ action, transaction_id: 99999999 }, 409], [{ action, transaction_id: 1 }, 409], [{ action, transaction_id: charge, owner: MARK }, 404]]),
       [`{"action": "${MARK}"`, 400], [`["${MARK}"]`, 400], ["null", 400], ["", 400], [{ ...ok, pad: MARK + "x".repeat(200_000) }, 413],
     ];
@@ -322,12 +368,12 @@ test("the demo's own deposits and charges can be settled and unsettled, and Bank
   const start = everything(db);
   const home = () => monthOverview(db, MONTH, DEMO_TODAY).home;
   const before = home();
-  const { changed } = changeNeeds(db, { ...before.needs.find((x) => x.id === "deposits")!.write as object }, DEMO_TODAY) as { changed: unknown };
-  assert.deepEqual(changed, CONFIRMED);
+  const { receipt } = changeNeeds(db, { ...before.needs.find((x) => x.id === "deposits")!.write as object }, DEMO_TODAY) as { receipt: string };
+  assert.deepEqual(everything(db, ["income_overrides"]).income_overrides!.filter((o) => PAYERS.includes(o.payer as string)), CONFIRMED);
   for (const c of before.unusual) changeNeeds(db, { action: "ack_charge", transaction_id: c.transaction_id }, DEMO_TODAY);
   assert.deepEqual(home().needs.map((x) => x.id), ["stub", "stale"]);
-  assert.deepEqual(Object.keys(start).filter((t) => JSON.stringify(everything(db, [t])[t]) !== JSON.stringify(start[t])), ["charge_acks", "income_overrides"]);
-  changeNeeds(db, { action: "undo_confirm_deposits", changed }, DEMO_TODAY);
+  assert.deepEqual(Object.keys(start).filter((t) => JSON.stringify(everything(db, [t])[t]) !== JSON.stringify(start[t])), ["charge_acks", "income_override_receipts", "income_overrides"]);
+  changeNeeds(db, { action: "undo_confirm_deposits", receipt }, DEMO_TODAY);
   for (const c of before.unusual) changeNeeds(db, { action: "unack_charge", transaction_id: c.transaction_id }, DEMO_TODAY);
   assert.deepEqual(home(), before);
   assert.deepEqual(everything(db), start);

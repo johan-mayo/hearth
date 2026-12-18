@@ -7,7 +7,7 @@
 // works across the common payroll layouts but is a first reading, not a verdict: the form shows
 // what was found for you to confirm, and checks it against the bank deposit.
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { looseDate } from "./import-vesting.ts";
 import { toCents } from "./money.ts";
 
@@ -17,15 +17,36 @@ export type StubField = (typeof STUB_FIELDS)[number];
 export const STUB_EXTRAS = ["match_401k", "roth_401k", "hsa_employer", "rsu"] as const;
 export type StubExtra = (typeof STUB_EXTRAS)[number];
 
-/** The PDF's text with its layout kept, so a label and its figures stay on one line. Throws a message fit to show. */
-export function pdfText(file: Buffer): string {
-  if (file.subarray(0, 5).toString("latin1") !== "%PDF-") throw new Error("That isn't a PDF. Download the pay stub as a PDF, or type the figures in");
-  try {
-    return execFileSync("pdftotext", ["-layout", "-", "-"], { input: file, timeout: 15000, maxBuffer: 4 * 1024 * 1024 }).toString("utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") throw new Error("Reading a PDF needs the pdftotext tool (the poppler-utils package), which isn't installed. Type the figures in instead");
-    throw new Error("That PDF couldn't be read. Type the figures in instead");
-  }
+/** How long pdftotext may take over one file, and how much text it may give back. */
+const PDF_TIME_MS = 15_000, PDF_TEXT_BYTES = 4 * 1024 * 1024;
+/** Hearth's own limit, past Node's: a pdftotext that leaves something of its own holding the pipe open can't keep the stub waiting. */
+const PDF_BACKSTOP_MS = 16_000;
+
+/**
+ * The PDF's text with its layout kept, so a label and its figures stay on one line. Fails with a message fit to show.
+ * The file goes in through a pipe and the text comes back through another: no shell, and no file on disk. Hearth answers
+ * other requests while it waits, and a pdftotext that takes too long, or says too much, is killed outright.
+ */
+export function pdfText(file: Buffer): Promise<string> {
+  if (file.subarray(0, 5).toString("latin1") !== "%PDF-") return Promise.reject(new Error("That isn't a PDF. Download the pay stub as a PDF, or type the figures in"));
+  return new Promise((done, failed) => {
+    const unread = () => new Error("That PDF couldn't be read. Type the figures in instead");
+    const child = execFile("pdftotext", ["-layout", "-", "-"], { encoding: "buffer", timeout: PDF_TIME_MS, killSignal: "SIGKILL", maxBuffer: PDF_TEXT_BYTES }, (err, text) => {
+      clearTimeout(backstop);
+      if (!err) return done(text.toString("utf8"));
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return failed(new Error("Reading a PDF needs the pdftotext tool (the poppler-utils package), which isn't installed. Type the figures in instead"));
+      // Too much text is ended with the signal Node is given for a time out, so it is killed outright either way.
+      failed(unread());
+    });
+    const backstop = setTimeout(() => {
+      child.kill("SIGKILL");
+      for (const pipe of [child.stdin, child.stdout, child.stderr]) pipe?.destroy();
+      failed(unread());
+    }, PDF_BACKSTOP_MS);
+    // One that stops reading early, as when it is killed, leaves the rest of the file unwritten: that is no error of ours.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(file);
+  });
 }
 
 /** Takes out anything shaped like a Social Security number or an account number, masked or not. */

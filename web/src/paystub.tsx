@@ -4,6 +4,8 @@ import { dayMonth, dayMonthYear, money, moneyExact, monthName, monthShort, plura
 import { ConfirmSheet, Field, FilePicker, Sheet, base64 } from "./setup.tsx";
 import { Empty, Panel, Row, Rows } from "./views.tsx";
 
+const MAX_PDF_BYTES = 5 * 1024 * 1024;
+
 type Stream = Overview["income"]["stubs"]["streams"][number];
 /** A stub for one deposit; or, with no deposit, for a paycheck the bank records don't show yet. */
 interface Target { stream: Stream | null; deposit: StubDeposit | null }
@@ -51,6 +53,8 @@ function PayStubDialog({ target, d, onClose, onSaved }: { target: Target; d: Ove
   const choose = async (file: File | undefined) => {
     if (!file) return;
     setFileName(file.name);
+    // Sent as text, a file grows by a third, and the server takes 8 MB in all. Better said here than by a connection cut short.
+    if (file.size > MAX_PDF_BYTES) return setError("That file is over 5 MB, which is larger than a pay stub. Type the figures in instead.");
     setBusy(true);
     setError(null);
     try {
