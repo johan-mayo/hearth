@@ -4,9 +4,11 @@
 // budget is what it is now, and every month is measured against that.
 //
 // Messages here are fixed sentences. What was sent is never repeated in one.
+import { asOne } from "./as-one.ts";
 import type { Db } from "./db.ts";
 import { formatCents, today as todayStr } from "./money.ts";
 import { plainName } from "./names.ts";
+import { TOO_LATE, isReceipt, newReceipt, sameReceipt } from "./receipt.ts";
 import { RequestError } from "./setup.ts";
 import { type RecurringModel, addMonths, isTransferCategory, median, monthEnd, recurringModel } from "./spending.ts";
 
@@ -57,14 +59,22 @@ export function listBudgets(db: Db): Budget[] {
   return rows.map(({ category, monthly_cents }) => ({ category, monthly_cents, unmatched: !used.has(fold(category)) }));
 }
 
-const budgetFor = (db: Db, name: string) => db.prepare("SELECT category, monthly_cents FROM budgets WHERE category = ? COLLATE NOCASE").get(name) as { category: string; monthly_cents: number } | undefined;
+interface Stored { category: string; monthly_cents: number; set_at: string }
+const budgetFor = (db: Db, name: string) => db.prepare("SELECT category, monthly_cents, set_at FROM budgets WHERE category = ? COLLATE NOCASE").get(name) as Stored | undefined;
 const named = (category: unknown) => {
   const name = categoryName(category);
   if (name === undefined) throw new RequestError(400, "A category is 1 to 40 characters of plain text.");
   return name;
 };
 
-/** What a change did: the category as it is kept, what its budget is now, and what it was before (null for none), which is what undoing it goes back to. */
+/** Refuses one budget more than there may be. */
+function roomForOne(db: Db): void {
+  if ((db.prepare("SELECT COUNT(*) AS n FROM budgets").get() as { n: number }).n >= MAX_BUDGETS) throw new RequestError(409, `Hearth keeps ${MAX_BUDGETS} budgets at most. Remove one to add another.`);
+}
+/** Whatever changes a budget calls this first, so that no undo from before the change is good after it. */
+const forgetUndo = (db: Db, name: string): void => { db.prepare("DELETE FROM budget_undos WHERE category = ? COLLATE NOCASE").run(name); };
+
+/** What a change did: the category as it is kept, what its budget is now, and what it was before (null for none). */
 export interface BudgetChange { category: string; monthly_cents: number | null; previous_cents: number | null }
 
 /** Sets a category's budget, new or not. A name that differs only in capitals is the same budget, and keeps the spelling it had. */
@@ -73,7 +83,8 @@ export function setBudget(db: Db, category: unknown, cents: unknown): BudgetChan
   if (isTransferCategory(name)) throw new RequestError(400, "Transfers are your own money moving, not spending, so they can't have a budget.");
   if (typeof cents !== "number" || !Number.isInteger(cents) || cents < 1 || cents > MAX_BUDGET_CENTS) throw new RequestError(400, "A budget is a whole number of cents, from $0.01 to $1,000,000.");
   const before = budgetFor(db, name);
-  if (!before && (db.prepare("SELECT COUNT(*) AS n FROM budgets").get() as { n: number }).n >= MAX_BUDGETS) throw new RequestError(409, `Hearth keeps ${MAX_BUDGETS} budgets at most. Remove one to add another.`);
+  if (!before) roomForOne(db);
+  forgetUndo(db, name);
   db.prepare("INSERT INTO budgets (category, monthly_cents) VALUES (?, ?) ON CONFLICT (category) DO UPDATE SET monthly_cents = excluded.monthly_cents, set_at = datetime('now')").run(name, cents);
   return { category: before?.category ?? name, monthly_cents: cents, previous_cents: before?.monthly_cents ?? null };
 }
@@ -82,8 +93,35 @@ export function setBudget(db: Db, category: unknown, cents: unknown): BudgetChan
 export function clearBudget(db: Db, category: unknown): BudgetChange {
   const name = named(category);
   const before = budgetFor(db, name);
+  forgetUndo(db, name);
   db.prepare("DELETE FROM budgets WHERE category = ? COLLATE NOCASE").run(name);
   return { category: before?.category ?? name, monthly_cents: null, previous_cents: before?.monthly_cents ?? null };
+}
+
+/** Keeps the budget as it was before a change and as the change left it, and gives the receipt that takes the change back. As many are kept as there can be budgets, which is the most that one press of Save can change. */
+function keepForUndo(db: Db, category: string, was: Stored | undefined): string {
+  const receipt = newReceipt();
+  const columns = (b: Stored | undefined) => [b?.category ?? null, b?.monthly_cents ?? null, b?.set_at ?? null];
+  db.prepare("INSERT INTO budget_undos (category, receipt, was_category, was_monthly_cents, was_set_at, became_category, became_monthly_cents, became_set_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .run(category, receipt, ...columns(was), ...columns(budgetFor(db, category)));
+  db.prepare("DELETE FROM budget_undos WHERE rowid NOT IN (SELECT rowid FROM budget_undos ORDER BY rowid DESC LIMIT ?)").run(MAX_BUDGETS);
+  return receipt;
+}
+
+/** Takes back the last change to a category's budget, as long as it has not been changed again since. The amount put back is the one kept here, and none of it is from the request. */
+function undoBudget(db: Db, category: unknown, receipt: unknown): BudgetChange {
+  const name = named(category);
+  if (!isReceipt(receipt)) throw new RequestError(400, "Send the receipt that came with what is to be undone.");
+  const kept = db.prepare("SELECT * FROM budget_undos WHERE category = ?").get(name) as { receipt: string; was_category: string | null; was_monthly_cents: number | null; was_set_at: string | null; became_category: string | null; became_monthly_cents: number | null; became_set_at: string | null } | undefined;
+  if (!kept || !sameReceipt(kept.receipt, receipt)) throw new RequestError(409, TOO_LATE);
+  const now = budgetFor(db, name);
+  // Changed since by something that left the receipt where it was.
+  if ((now?.category ?? null) !== kept.became_category || (now?.monthly_cents ?? null) !== kept.became_monthly_cents || (now?.set_at ?? null) !== kept.became_set_at) throw new RequestError(409, TOO_LATE);
+  if (kept.was_category === null) return clearBudget(db, name);
+  if (!now) roomForOne(db);
+  forgetUndo(db, name);
+  db.prepare("INSERT OR REPLACE INTO budgets (category, monthly_cents, set_at) VALUES (?, ?, ?)").run(kept.was_category, kept.was_monthly_cents, kept.was_set_at);
+  return { category: kept.was_category, monthly_cents: kept.was_monthly_cents, previous_cents: now?.monthly_cents ?? null };
 }
 
 export interface BudgetStatus extends Budget {
@@ -232,9 +270,22 @@ export function budgetsRequest(db: Db, query: URLSearchParams, thisMonth: string
   };
 }
 
-/** POST /api/budgets: `{category, monthly_cents}` sets one budget, and `monthly_cents: null` takes it away. One at a time, and never by leaving something out. */
-export function changeBudget(db: Db, body: Record<string, unknown>): BudgetChange {
+/**
+ * POST /api/budgets: `{category, monthly_cents}` sets one budget, and `monthly_cents: null` takes it away. One at a time, and
+ * never by leaving something out. What comes back has a receipt, or null if there was nothing to change, and
+ * `{category, receipt}` takes that change back. A change and its receipt, or the undo and the end of its receipt, are made
+ * together or not at all.
+ */
+export function changeBudget(db: Db, body: Record<string, unknown>): BudgetChange & { receipt: string | null } {
+  if (body.receipt !== undefined) {
+    if (Object.keys(body).some((key) => key !== "category" && key !== "receipt")) throw new RequestError(400, "To undo a change, send its category and its receipt, and nothing else.");
+    return asOne(db, () => ({ ...undoBudget(db, body.category, body.receipt), receipt: null }));
+  }
   if (Object.keys(body).some((key) => key !== "category" && key !== "monthly_cents")) throw new RequestError(400, "Send a category and its monthly_cents, and nothing else.");
   if (body.monthly_cents === undefined) throw new RequestError(400, "Send monthly_cents: an amount, or null to remove the budget.");
-  return body.monthly_cents === null ? clearBudget(db, body.category) : setBudget(db, body.category, body.monthly_cents);
+  return asOne(db, () => {
+    const before = budgetFor(db, named(body.category));
+    const change = body.monthly_cents === null ? clearBudget(db, body.category) : setBudget(db, body.category, body.monthly_cents);
+    return { ...change, receipt: before || change.monthly_cents !== null ? keepForUndo(db, change.category, before) : null };
+  });
 }

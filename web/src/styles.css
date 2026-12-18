@@ -106,6 +106,7 @@ small { color: var(--ink-2); font-size: var(--fs-1); margin-left: 6px; font-weig
 .menu-group > span { padding: 0 6px; color: var(--ink-2); font-size: var(--fs-1); }
 .asof { color: var(--ink-2); font-size: var(--fs-1); }
 .foot-notes { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-top: 24px; padding: 0 4px; }
+.foot-notes .notice { flex-basis: 100%; }
 /* The same choice as a list: for a household too large for the toggle, and on a phone. */
 .who-select { min-width: 0; max-width: 11em; padding: 6px 10px; border: 1px solid var(--field-edge); border-radius: 99px; background: var(--surface); color: inherit; font: inherit; font-size: var(--fs-2); }
 /* First load: the shape of the page, with nothing in it yet. */

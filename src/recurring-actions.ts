@@ -3,12 +3,15 @@
 // The list is rows of its own (recurring_items), and they are all that is written here: no transaction,
 // no account, and nothing said about a merchant elsewhere. What Hearth suggests goes on the list only when
 // it is confirmed, and what is confirmed is worked out afresh from the records, so a request can name a
-// suggestion but not make one up. Messages are fixed sentences: what was sent is never repeated in one.
+// suggestion but not make one up. Each change comes with a receipt (src/receipt.ts), and undoing it takes that and
+// nothing else: what there was before is kept here. Messages are fixed sentences: what was sent is never repeated in one.
 import { NOT_PLAIN, categoryName } from "./budgets.ts";
+import { asOne } from "./as-one.ts";
 import type { Db } from "./db.ts";
 import { today as todayStr } from "./money.ts";
 import { plainName } from "./names.ts";
 import { people } from "./queries.ts";
+import { TOO_LATE, isReceipt, newReceipt, sameReceipt } from "./receipt.ts";
 import { CADENCES, SECTIONS, SNOOZE_MONTHS, type Cadence, type Charge, type NudgeKind, type RecurringEntry, type Status, type StoredItem, chargesByMerchant, chargesOf, due, merchantOfItem, anotherPrice, monthsOn, nextDue, recurringItems, recurringSuggestions, storedItems } from "./recurring.ts";
 import { RequestError } from "./setup.ts";
 import { type SpendingKind, isTransferCategory, merchantKey, usualKind } from "./spending.ts";
@@ -22,7 +25,7 @@ const DETAILS = ["name", "section", "amount_cents", "cadence", "next_charge_on",
 const FIELDS = {
   confirm: ["merchant", "section"],
   dismiss: ["merchant"],
-  undo: ["id", "of", "status", "amount_cents", "kinds"],
+  undo: ["id", "receipt"],
   add: DETAILS,
   edit: ["id", ...DETAILS],
   move: ["id", "section"],
@@ -30,7 +33,7 @@ const FIELDS = {
   pause: ["id"],
   resume: ["id"],
   cancel: ["id"],
-  uncancel: ["id", "status"],
+  uncancel: ["id"],
   remove: ["id"],
   accept_price: ["id", "amount_cents"],
   keep_price: ["id", "amount_cents"],
@@ -126,6 +129,12 @@ function insert(db: Db, columns: Columns): number {
   const names = Object.keys(columns);
   return Number(db.prepare(`INSERT INTO recurring_items (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`).run(...Object.values(columns)).lastInsertRowid);
 }
+/** Takes one out altogether: its answers and its receipt are deleted by name, and not left for the database to clear up after it. */
+function drop(db: Db, id: number): void {
+  db.prepare("DELETE FROM recurring_undos WHERE item_id = ?").run(id);
+  db.prepare("DELETE FROM recurring_nudges WHERE item_id = ?").run(id);
+  db.prepare("DELETE FROM recurring_items WHERE id = ?").run(id);
+}
 
 /**
  * Makes room for an item under its merchant and account. Two on the list that would both count the same
@@ -136,7 +145,7 @@ function makeRoom(db: Db, item: Pick<StoredItem, "merchant" | "name" | "account_
   const same = storedItems(db).filter((i) => i.id !== self && merchantOfItem(i) === merchantOfItem(item));
   if (same.some((i) => i.status !== "dismissed" && (i.account_id === null || item.account_id === null || i.account_id === item.account_id))) throw new RequestError(409, TWICE);
   const gone = same.filter((i) => i.status === "dismissed" && i.account_id === item.account_id);
-  for (const { id } of gone) db.prepare("DELETE FROM recurring_items WHERE id = ?").run(id);
+  for (const { id } of gone) drop(db, id);
   return same.some((i) => i.status === "dismissed");
 }
 
@@ -166,37 +175,49 @@ function settleSuggestion(db: Db, body: Body, status: "active" | "dismissed", to
   });
 }
 
-/** What an undo takes besides the item's id, for each thing that can be undone. */
-const UNDOES = { confirm: [], dismiss: [], remove: ["status"], accept_price: ["amount_cents"], keep_price: [], nudge: ["kinds"] } as const;
-const TOO_LATE = "That can't be undone any more.";
+/** Rows of recurring_items and recurring_nudges as they were at one moment. */
+interface Rows { items: StoredItem[]; answers: Record<string, string | number | null>[] }
+const rowsNow = (db: Db): Rows => ({ items: storedItems(db), answers: db.prepare("SELECT * FROM recurring_nudges ORDER BY item_id, kind").all().map((r) => ({ ...r })) as Rows["answers"] });
+/** One item's rows, all of them and every column, as text to compare. `updated_at` alone would not do: it is to the second, and not every change to a row moves it. */
+const asItIs = (db: Db, id: number): string => { const { items, answers } = rowsNow(db); return JSON.stringify({ items: items.filter((i) => i.id === id), answers: answers.filter((a) => a.item_id === id) }); };
+/** Puts back a row that was kept. Only columns the table has are named: what is in the kept text never gets into the SQL as anything else. */
+function putBack(db: Db, table: "recurring_items" | "recurring_nudges", row: object): void {
+  const columns = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+  const kept = Object.entries(row).filter(([name]) => columns.has(name)) as [string, string | number | null][];
+  db.prepare(`INSERT INTO ${table} (${kept.map(([name]) => name).join(", ")}) VALUES (${kept.map(() => "?").join(", ")})`).run(...kept.map(([, value]) => value));
+}
 
-/** Takes back the last thing done to an item, as long as nothing else has been done to it since. */
+/**
+ * Keeps what a change to an item replaced, in place of what the change before it did, and gives the receipt that
+ * takes it back. That is the item as it was, if it was there, and any that were turned down and gave way to it.
+ * How the change left the item is kept too, so that a change made anywhere else since is seen.
+ * Null when the item is gone altogether: there is nothing to put a receipt beside, and the page asks first.
+ */
+function keepForUndo(db: Db, id: number, before: Rows): string | null {
+  const left = new Set(storedItems(db).map((i) => i.id));
+  if (!left.has(id)) return null;
+  const items = before.items.filter((i) => i.id === id || !left.has(i.id));
+  const was: Rows = { items, answers: before.answers.filter((a) => items.some((i) => i.id === a.item_id)) };
+  const receipt = newReceipt();
+  db.prepare("INSERT OR REPLACE INTO recurring_undos (item_id, receipt, was, became) VALUES (?, ?, ?, ?)").run(id, receipt, JSON.stringify(was), asItIs(db, id));
+  return receipt;
+}
+
+/** Takes back the last thing done to an item, as long as nothing else has been done to it since. All of what is put back is from here, and none of it from the request. */
 function undo(db: Db, body: Body): number {
-  const of = oneOf(body.of, Object.keys(UNDOES) as (keyof typeof UNDOES)[], "Say what is to be undone.");
-  if (Object.keys(body).some((key) => key !== "id" && key !== "of" && !(UNDOES[of] as readonly string[]).includes(key))) throw new RequestError(400, "Send what that action takes, and nothing else.");
   const item = itemOf(db, body.id);
-  if (of === "accept_price" || of === "keep_price") {
-    const amount_cents = of === "accept_price" ? amountOf(body.amount_cents) : item.amount_cents;
-    const answer = db.prepare("SELECT decision, amount_cents FROM recurring_nudges WHERE item_id = ? AND kind = 'price_change'").get(item.id) as { decision: string; amount_cents: number } | undefined;
-    if (answer?.decision !== (of === "accept_price" ? "accepted" : "kept") || (of === "accept_price" && answer.amount_cents !== item.amount_cents)) throw new RequestError(409, TOO_LATE);
-    forget(db, item.id, ["price_change"]);
-    update(db, item.id, { amount_cents });
-    return item.id;
-  }
-  if (of === "nudge") {
-    if (forget(db, item.id, kindsOf(body.kinds)) === 0) throw new RequestError(409, TOO_LATE);
-    return item.id;
-  }
-  if (of === "remove") {
-    const status = oneOf(body.status, ["active", "paused", "cancelled"], "Say what it was before: active, paused or cancelled.");
-    if (item.status !== "dismissed" || item.updated_at === null || (status === "cancelled") !== (item.cancelled_on !== null)) throw new RequestError(409, TOO_LATE);
-    makeRoom(db, item, item.id);
-    update(db, item.id, { status });
-    return item.id;
-  }
-  const answered = db.prepare("SELECT 1 FROM recurring_nudges WHERE item_id = ?").get(item.id);
-  if (item.origin !== "detected" || item.status !== (of === "confirm" ? "active" : "dismissed") || item.updated_at !== null || answered) throw new RequestError(409, TOO_LATE);
-  db.prepare("DELETE FROM recurring_items WHERE id = ?").run(item.id);
+  if (!isReceipt(body.receipt)) throw new RequestError(400, "Send the receipt that came with what is to be undone.");
+  const kept = db.prepare("SELECT receipt, was, became FROM recurring_undos WHERE item_id = ?").get(item.id) as { receipt: string; was: string; became: string } | undefined;
+  if (!kept || !sameReceipt(kept.receipt, body.receipt)) throw new RequestError(409, TOO_LATE);
+  if (kept.became !== asItIs(db, item.id)) throw new RequestError(409, TOO_LATE);
+  const { items, answers } = JSON.parse(kept.was) as Rows;
+  // One that gave way may have had its id given to another since, and something else may be on the list for the same charges.
+  if (items.some((was) => was.id !== item.id && storedItems(db).some((i) => i.id === was.id))) throw new RequestError(409, TOO_LATE);
+  for (const was of items) if (was.status !== "dismissed") makeRoom(db, was, item.id);
+  // The receipt goes with the item, so it is good once.
+  drop(db, item.id);
+  for (const was of items) putBack(db, "recurring_items", was);
+  for (const was of answers) putBack(db, "recurring_nudges", was);
   return item.id;
 }
 
@@ -208,9 +229,6 @@ const kindsOf = (value: unknown): NudgeKind[] => {
 };
 function answer(db: Db, id: number, kind: NudgeKind | "price_change", decision: string, amount_cents: number | null = null, snooze_until: string | null = null): void {
   db.prepare("INSERT OR REPLACE INTO recurring_nudges (item_id, kind, decision, amount_cents, snooze_until) VALUES (?, ?, ?, ?, ?)").run(id, kind, decision, amount_cents, snooze_until);
-}
-function forget(db: Db, id: number, kinds: (NudgeKind | "price_change")[]): number {
-  return kinds.reduce((n, kind) => n + Number(db.prepare("DELETE FROM recurring_nudges WHERE item_id = ? AND kind = ?").run(id, kind).changes), 0);
 }
 const entryOf = (db: Db, id: number, today: string) => recurringItems(db, today).find((i) => i.id === id);
 
@@ -290,12 +308,16 @@ function setStatus(db: Db, id: unknown, from: Status[], status: Status, refusal:
 function remove(db: Db, id: unknown): number {
   const item = listedItem(db, id);
   if (item.origin === "detected") update(db, item.id, { status: "dismissed" });
-  else db.prepare("DELETE FROM recurring_items WHERE id = ?").run(item.id);
+  else drop(db, item.id);
   return item.id;
 }
 
-/** Does the one thing asked for, and answers with the item's id and how it is now: null if it is not on the list. */
-export function changeRecurring(db: Db, body: Body, today: string = todayStr()): { id: number; item: RecurringEntry | null } {
+/**
+ * Does the one thing asked for, and answers with the item's id, how it is now (null if it is not on the list), and
+ * the receipt that undoes it: null for an undo, and for an item that is gone altogether. The change and its receipt,
+ * or the undo and the end of its receipt, are made together or not at all.
+ */
+export function changeRecurring(db: Db, body: Body, today: string = todayStr()): { id: number; item: RecurringEntry | null; receipt: string | null } {
   const { action, ...rest } = body;
   if (typeof action !== "string" || !Object.hasOwn(FIELDS, action)) throw new RequestError(400, "That isn't something that can be done here.");
   const known = action as keyof typeof FIELDS;
@@ -318,17 +340,16 @@ export function changeRecurring(db: Db, body: Body, today: string = todayStr()):
     pause: () => setStatus(db, rest.id, ["active"], "paused", "Only one that is active can be paused."),
     resume: () => setStatus(db, rest.id, ["paused"], "active", "That isn't paused.", again((i) => i.updated_at)),
     cancel: () => setStatus(db, rest.id, ["active", "paused"], "cancelled", "That is cancelled already.", () => ({ cancelled_on: today })),
-    uncancel: () => {
-      // Pressing Undo on one that was paused goes back to paused.
-      const status = rest.status === undefined ? "active" : oneOf(rest.status, ["active", "paused"], "Say what it was before: active or paused.");
-      return setStatus(db, rest.id, ["cancelled"], status, "That isn't cancelled.", (item) => ({ cancelled_on: null, ...again((i) => i.cancelled_on)(item) }));
-    },
+    uncancel: () => setStatus(db, rest.id, ["cancelled"], "active", "That isn't cancelled.", (item) => ({ cancelled_on: null, ...again((i) => i.cancelled_on)(item) })),
     remove: () => remove(db, rest.id),
     accept_price: () => settlePrice(db, rest, true, today),
     keep_price: () => settlePrice(db, rest, false, today),
     nudge_still_using: () => settleNudge(db, rest, false, today),
     nudge_snooze: () => settleNudge(db, rest, true, today),
   };
-  const id = act[known]();
-  return { id, item: entryOf(db, id, today) ?? null };
+  return asOne(db, () => {
+    const before = known === "undo" ? null : rowsNow(db);
+    const id = act[known]();
+    return { id, item: entryOf(db, id, today) ?? null, receipt: before && keepForUndo(db, id, before) };
+  });
 }

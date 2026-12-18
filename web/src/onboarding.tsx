@@ -79,7 +79,7 @@ export function Household({ d, onDone }: { d: Overview; onDone: () => void }) {
         <Brand />
         <p className="eyebrow">Step 1 of 3 · Who this is for</p>
         <h1>Whose money are you tracking?</h1>
-        <p>Start with yourself. If you manage money with a partner, add them too: each account can then be marked as yours, theirs, or joint, and you can look at everything together or at one person at a time. Just you is fine, and people can be added later.</p>
+        <p>Start with yourself. If you manage money with a partner, add them too: each account can then be marked as yours, theirs, or joint, and you can look at everything together or at one person at a time. That only changes what is shown: everyone who can open Hearth can see and change everything. Just you is fine, and people can be added later.</p>
       </header>
       <section className="panel">{fields}</section>
       <p className="foot">{WHY_ASKED}</p>

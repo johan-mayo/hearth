@@ -179,7 +179,7 @@ export function nextDue({ next_charge_on: from, charged_through, cadence }: Pick
   return { next: due(from, cadence, n), missed };
 }
 
-/** Whether something of this owner's is shown in a person's view: what is theirs and what is joint. Together shows everything. */
+/** Whether something of this owner's is shown in a person's view: what is theirs and what is joint. Together shows everything, and anyone can ask for it: a view is not a permission. */
 const shownTo = (who: string | undefined, owner: string | null) => who === undefined || owner === null || owner.toLowerCase() === "joint" || owner.toLowerCase() === who.toLowerCase();
 
 const accountsById = (db: Db) => new Map((db.prepare("SELECT id, name, owner FROM accounts").all() as { id: number; name: string; owner: string }[]).map((a) => [a.id, a]));

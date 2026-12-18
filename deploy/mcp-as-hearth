@@ -1,0 +1,9 @@
+#!/bin/sh
+# Sample: /usr/local/libexec/hearth/mcp-as-hearth, root:root 0755, in folders only root can write to.
+# What sudo runs, as Hearth's user, for /usr/local/bin/hearth-mcp. The sudo rule lets it run with no
+# arguments only.
+set -eu
+umask 077
+cd / || exit 1
+exec /usr/bin/env -i FIN_DB=/var/lib/hearth/finance.db PATH=/usr/bin:/bin LANG=C.UTF-8 \
+  /usr/bin/node --disable-warning=ExperimentalWarning /opt/hearth/current/src/mcp.ts

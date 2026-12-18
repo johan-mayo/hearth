@@ -111,7 +111,7 @@ test("the Recurring tile: suggestions are confirmed and turned down with a way b
     for (const [title, part] of [["Bills", now.bill], ["Subscriptions", now.subscription]] as const) assert.ok(tile.includes(`${title} ${money(part.monthly_cents)} a month`), title);
     // Nothing but the list itself was written.
     const all = stored();
-    assert.deepEqual({ ...all, recurring_items: [] }, start);
+    assert.deepEqual({ ...all, recurring_items: [], recurring_undos: [] }, start);
     // With the list opened up again, the card beside it goes by what was confirmed, and leads back here.
     await press(".ledger-sum", "Show everything");
     await p.until("!document.querySelector('.recurring') && !!document.querySelector('.recurring-card')", "the card");
@@ -230,12 +230,15 @@ test("a new price and a subscription that may be forgotten are asked about on th
     await press(NOTE, "Undo");
     await said("Undone.");
     assert.equal(samplecast().amount_cents, 2300);
+    // It is as it was before either press, so everything that was asked is asked again.
+    await p.until(`${notes} === ${JSON.stringify(asked)}`, "the same questions as at first");
 
     await press(".recurring", "Still using it: Sample Gym");
     await said("won't ask about Sample Gym again");
-    await p.until(`!(${notes}).includes('Charging')`, "the question to go");
+    const gym = "[...document.querySelectorAll('.renewal-note button')].some((b) => b.textContent === 'Still using it: Sample Gym')";
+    await p.until(`!${gym}`, "the question to go");
     await press(NOTE, "Undo");
-    await p.until(`(${notes}).includes('Charging')`, "the question to be back");
+    await p.until(gym, "the question to be back");
     // Cancel only opens the item's own form, with the keyboard on the button that does it.
     await press(".recurring", "Cancel: Sample Gym");
     await p.until("!!document.querySelector('dialog .renewal-does')", "the form");

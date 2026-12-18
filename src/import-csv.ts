@@ -10,6 +10,8 @@ import { accountLink } from "./sync.ts";
 export interface CsvImportOptions {
   account: string;
   file: string;
+  /** The file's text, when it was given on standard input rather than by path. */
+  text?: string;
   /** Column header overrides; otherwise detected from common bank export names. */
   dateCol?: string;
   amountCol?: string;
@@ -198,7 +200,7 @@ export interface CsvSampleRow { posted_on: string; description: string; amount_c
 /** Imports a CSV file by path, for the command line. Stops with instructions when a column can't be found. */
 export function importCsv(db: Db, opts: CsvImportOptions) {
   const result = inTransaction(db, () =>
-    importCsvText(db, opts.account, readFileSync(opts.file, "utf8"), {
+    importCsvText(db, opts.account, opts.text ?? readFileSync(opts.file, "utf8"), {
       columns: { date: opts.dateCol, description: opts.descriptionCol, amount: opts.amountCol, debit: opts.debitCol, credit: opts.creditCol, category: opts.categoryCol },
       invert: opts.invert, headerLine: opts.headerLine, dryRun: opts.dryRun,
     }),

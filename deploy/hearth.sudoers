@@ -1,0 +1,12 @@
+# Sample: /etc/sudoers.d/hearth, root:root 0440. Change OWNER to the owner's login, then check it before
+# anything else: visudo -cf /etc/sudoers.d/hearth
+# Needs sudo 1.9.3 or newer, for runcwd= (sudo -V says which). The two scripts, and /usr/local/libexec and
+# /usr/local/libexec/hearth above them, must be root's and writable by nobody else.
+#
+# The owner may run these two, as Hearth's user, without a password, and nothing else as that user.
+# fin-as-hearth takes any arguments (it passes them all to fin); mcp-as-hearth takes none ("").
+# Nothing of the owner's environment gets through (env_reset, and no SETENV), the command starts in /,
+# and what it makes is Hearth's user's alone (umask 0077, added to the owner's own).
+Cmnd_Alias HEARTH_CMDS = /usr/local/libexec/hearth/fin-as-hearth, /usr/local/libexec/hearth/mcp-as-hearth ""
+Defaults!HEARTH_CMDS env_reset, !setenv, secure_path="/usr/bin:/bin", umask=0077, runcwd=/
+OWNER ALL = (hearth : hearth) NOPASSWD: HEARTH_CMDS

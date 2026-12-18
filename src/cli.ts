@@ -1,15 +1,19 @@
 import { parseArgs, type ParseArgsConfig } from "node:util";
+import { refuseUnlessPlain } from "./guard.ts";
 import { dbPath, openDb } from "./db.ts";
 import { importCsv } from "./import-csv.ts";
 import { ACCOUNT_TYPES, INCOME_EVENT_TYPES, INCOME_KINDS, addAccount, addIncomeEvent, addIncomeSource, addTaxPayment, setBalance, setHolding, setRecurringOverride } from "./ledger.ts";
 import { merchantKey } from "./spending.ts";
 import { formatCents, parseDate, toCents, today } from "./money.ts";
 import { listAccounts, netWorth, netWorthHistory } from "./queries.ts";
-import { readFileSync } from "node:fs";
-import { type Batch, readBatch } from "./batch.ts";
+import { readFileSync, readSync } from "node:fs";
+import { isatty } from "node:tty";
+import { join } from "node:path";
+import { type Batch, MAX_BATCH_BYTES, readBatch } from "./batch.ts";
 import { inTransaction } from "./db.ts";
+import { backupsDir, drillBackup, makeBackup } from "./backup.ts";
 import { freshDatabase } from "./fresh.ts";
-import { type SyncResult, dismissReview, feedAccounts, forgetFeedAccount, hasAccounts, importCategoryMap, inboxDir, linkAccount, openReviews, pruneInbox, reapplyProcessed, remapCategories, setCategoryMapping, syncFile, syncInbox, syncRunning, syncStatus, unlinkAccount } from "./sync.ts";
+import { type SyncResult, addToInbox, dismissReview, feedAccounts, forgetFeedAccount, hasAccounts, importCategoryMap, inboxDir, linkAccount, openReviews, pruneInbox, reapplyProcessed, remapCategories, setCategoryMapping, syncFile, syncInbox, syncRunning, syncStatus, unlinkAccount } from "./sync.ts";
 
 const HELP = `fin — household finance database
 
@@ -17,13 +21,17 @@ const HELP = `fin — household finance database
   fin init --fresh [--owner <name>] [--dry-run]    start a new, empty database; refuses if one is already there
   fin init --fresh --force-new                     the same, after renaming the one already there to <name>.bak-<time>
   fin path                                         print where the database lives
+  fin backup [--before]                            copy the database into backups/ beside it, check the copy, and
+                                                   delete old ones (keeps 7 daily, 4 weekly; --before: one kept 30 days)
+  fin backup drill <file>                          restore a backup in a temporary folder, check it, and say how many
+                                                   rows each table has; the folder is deleted after
 
   fin account add <name> --type <type> [--institution X] [--owner X] [--tax-treatment X]
   fin account list
   fin balance set <account> <amount> [--date YYYY-MM-DD]
   fin holding set <account> <symbol> --value <amount> [--quantity N] [--cost-basis <amount>]
                                      [--asset-class X] [--date YYYY-MM-DD]
-  fin import <account> <file.csv> [--invert] [--dry-run] [--header-line N]
+  fin import <account> <file.csv | -> [--invert] [--dry-run] [--header-line N]
                                   [--date-col X] [--amount-col X] [--description-col X]
                                   [--debit-col X] [--credit-col X] [--category-col X]
 
@@ -36,6 +44,7 @@ const HELP = `fin — household finance database
   fin recurring set <merchant> bill|subscription|adhoc   correct how a merchant is classified
 
   fin sync [--dry-run]                             apply the bank-feed batches waiting in the inbox
+  fin inbox add [--dry-run] < batch.json           check one batch given on standard input and put it in the inbox
   fin sync --file <batch.json> [--dry-run]         apply one batch file, leaving the file where it is
   fin sync --bootstrap [--owner <name>] [--dry-run]  for a database with no accounts: make one per feed account, linked
   fin sync status [--details]                      last sync, unlinked feed accounts, anything to review
@@ -44,7 +53,7 @@ const HELP = `fin — household finance database
                                                    folders; --apply deletes them
   fin sync reapply [--dry-run]                     go back over processed batches, after linking an account
   fin sync map <feed category> <category|none>     say what a feed category means here
-  fin category-map import <file.json>              load many such meanings at once; ones already set here are kept
+  fin category-map import <file.json | ->          load many such meanings at once; ones already set here are kept
   fin sync remap [--dry-run]                       re-file feed rows after the category map has changed
   fin sync dismiss <review id>                     settle a review by keeping the transaction as it is
   fin link [--file <batch.json>]                   list the feed's accounts and what each is linked to
@@ -59,6 +68,36 @@ Account types: ${Object.keys(ACCOUNT_TYPES).join(", ")}
 Income kinds:  ${INCOME_KINDS.join(", ")}
 Income types:  ${INCOME_EVENT_TYPES.join(", ")}
 Loans and cards are entered as the positive amount owed.`;
+
+/** Largest CSV file read from standard input: as much as the app takes in one upload. */
+const MAX_CSV_BYTES = 8 * 1024 * 1024;
+
+/**
+ * What is given on standard input, as text. When fin runs as Hearth's user, it can't read the owner's files, so
+ * they come this way: "-" in place of a file, or `fin inbox add < batch.json`.
+ */
+function fromStdin(what: string, limit: number): string {
+  if (isatty(0)) throw new Error(`Give ${what} on standard input, as in: fin ... < file`);
+  const chunks: Buffer[] = [];
+  const chunk = Buffer.alloc(64 * 1024);
+  let size = 0;
+  for (;;) {
+    let n: number;
+    try {
+      n = readSync(0, chunk, 0, chunk.length, null);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EAGAIN") { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); continue; }
+      if (code === "EOF") break;
+      throw err;
+    }
+    if (n === 0) break;
+    size += n;
+    if (size > limit) throw new Error(`${what[0]!.toUpperCase()}${what.slice(1)} on standard input is larger than ${limit / 1024 / 1024} MB. Nothing was done.`);
+    chunks.push(Buffer.from(chunk.subarray(0, n)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
 
 function args(argv: string[], options: NonNullable<ParseArgsConfig["options"]> = {}) {
   const parsed = parseArgs({ args: argv, options, allowPositionals: true });
@@ -99,6 +138,40 @@ function main(argv: string[]): void {
     if (plan.backup) console.log("If the app or the MCP server is running, restart it: it is still holding the old file.");
     return console.log(`Next, with the feed's batch in the inbox: fin sync --bootstrap${plan.owner ? "" : " --owner <name>"} --dry-run`);
   }
+
+  if (a === "backup") {
+    // Nothing here opens the database to write: a backup reads it, and a drill reads only the file it is given.
+    if (b === "drill") {
+      const { pos } = args(rest);
+      if (pos.length !== 1) throw new Error(`Give one backup file: fin backup drill <file>`);
+      const drilled = drillBackup(pos[0]!);
+      console.log(`The backup restored, passed SQLite's integrity check, and opened. Its temporary folder is deleted.`);
+      console.log(`Schema version ${drilled.file_version}${drilled.version !== drilled.file_version ? `, brought up to ${drilled.version} in the copy` : ""}.`);
+      for (const t of drilled.tables) console.log(`  ${t.name}: ${t.rows}`);
+      return;
+    }
+    const { opt, pos } = args([b ?? "", ...rest].filter(Boolean), { before: { type: "boolean" } });
+    if (pos.length) throw new Error(`"fin backup" takes only --before. To check a backup: fin backup drill <file>`);
+    const made = makeBackup({ before: opt.before === true });
+    console.log(`Backed up to ${join(backupsDir(), made.name)}, and checked: ${made.tables} tables, every row there.`);
+    if (made.deleted.length) console.log(`Deleted ${made.deleted.length} older ${made.deleted.length === 1 ? "backup" : "backups"}: ${made.deleted.join(", ")}`);
+    return;
+  }
+
+  if (two === "inbox add") {
+    // Nothing here opens the database: the batch is checked on its own, and left for a sync to apply.
+    const { opt, pos } = args(rest, { "dry-run": { type: "boolean" } });
+    if (pos.length) throw new Error(`"fin inbox add" reads the batch from standard input: fin inbox add < batch.json`);
+    const text = fromStdin("the batch", MAX_BATCH_BYTES);
+    if (opt["dry-run"] === true) {
+      const read = readBatch(text);
+      if (!read.ok) throw new Error(`That isn't a usable batch. Nothing was added.\n  ${read.errors.join("\n  ")}`);
+      return console.log(`A usable batch: ${plural(read.batch.accounts.length, "account")}, ${plural(read.batch.transactions.length, "transaction")}. Dry run: nothing added.`);
+    }
+    const { name, batch } = addToInbox(text);
+    return console.log(`Added to the inbox as ${name}: ${plural(batch.accounts.length, "account")}, ${plural(batch.transactions.length, "transaction")}. Apply it with: fin sync`);
+  }
+  if (a === "inbox") throw new Error(`Unknown command "${two}". Run "fin help" for usage.`);
 
   const db = openDb();
 
@@ -148,7 +221,8 @@ function main(argv: string[]): void {
       "header-line": str, invert: { type: "boolean" }, "dry-run": { type: "boolean" },
     });
     const result = importCsv(db, {
-      account: need(pos[0], "account name"), file: need(pos[1], "CSV file path"),
+      account: need(pos[0], "account name"), file: need(pos[1], "CSV file path, or - for standard input"),
+      text: pos[1] === "-" ? fromStdin("the CSV file", MAX_CSV_BYTES) : undefined,
       dateCol: text(opt["date-col"]), amountCol: text(opt["amount-col"]), descriptionCol: text(opt["description-col"]),
       debitCol: text(opt["debit-col"]), creditCol: text(opt["credit-col"]), categoryCol: text(opt["category-col"]),
       headerLine: num(opt["header-line"]), invert: opt.invert === true, dryRun: opt["dry-run"] === true,
@@ -234,7 +308,8 @@ function main(argv: string[]): void {
     if (b !== "import") throw new Error(`Unknown command "${two}". Run "fin help" for usage.`);
     const { pos } = args(rest);
     // Counts only: what a household calls things is its own business, and this may end up in a log.
-    const { added, kept } = importCategoryMap(db, readFileSync(need(pos[0], "JSON file"), "utf8"));
+    const file = need(pos[0], "JSON file, or - for standard input");
+    const { added, kept } = importCategoryMap(db, file === "-" ? fromStdin("the category map", MAX_CSV_BYTES) : readFileSync(file, "utf8"));
     return console.log(`${plural(added, "mapping")} added, ${kept} already set here and kept. Run "fin sync remap --dry-run" to see whether any row would be filed differently.`);
   }
 
@@ -410,6 +485,7 @@ function printStatus(db: ReturnType<typeof openDb>, details = false): void {
   console.log(`Settle one, keeping the transaction, with: fin sync dismiss <id>`);
 }
 
+refuseUnlessPlain("fin", true);
 try {
   main(process.argv.slice(2));
 } catch (err) {

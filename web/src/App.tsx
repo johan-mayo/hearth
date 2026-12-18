@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { send, useMonth, type Overview } from "./api.ts";
+import { BackupNotice } from "./backup.tsx";
 import { BudgetsView } from "./budgets-page.tsx";
 import { BudgetNoteBar, BudgetsDialog, useBudgetNote } from "./budgets.tsx";
 import { SyncBanner, SyncSheet, useBankSync } from "./sync.tsx";
@@ -176,6 +177,7 @@ export function App() {
           <p className="asof viewing">
             Only what is in {data.viewing}'s name.
             {data.joint_left_out && ` ${plural(data.joint_left_out.accounts, "joint account")} worth ${money(data.joint_left_out.net_worth_cents)} ${data.joint_left_out.accounts === 1 ? "is" : "are"} left out; see Together.`}
+            {` ${NOT_A_PERMISSION}`}
           </p>
         )}
         {views[topic]}
@@ -183,6 +185,8 @@ export function App() {
       <footer className="foot-notes">
         <p className="asof">{asOf}</p>
         {data.sync && <SyncNote sync={data.sync} onOpen={() => setSyncOpen(true)} />}
+        {/* At the foot, so that arriving after the page moves nothing anyone is about to press. */}
+        <BackupNotice />
       </footer>
       {/* What was just changed, and the way back, over the foot of the page wherever it is scrolled to. The dialog has its own while it is open. */}
       {!budgetsOpen && <BudgetNoteBar notes={budgetNotes} floating />}
@@ -220,10 +224,13 @@ function MonthNav({ months, month, onPick }: { months: string[]; month: string; 
   );
 }
 
+/** Said of the switch wherever it is explained: it hides nothing from anyone. */
+const NOT_A_PERMISSION = "The person switch changes what is shown. It isn't a permission: everyone who can open Hearth can see and change everything.";
+
 /** Whose money to show: everyone's together, or what is in one person's name. */
 function WhoToggle({ names, viewing, onPick }: { names: string[]; viewing: string | null; onPick: (name: string | null) => void }) {
   return (
-    <div className="seg who" role="group" aria-label="Whose money to show">
+    <div className="seg who" role="group" aria-label="Whose money to show" aria-description={NOT_A_PERMISSION} title={NOT_A_PERMISSION}>
       {[null, ...names].map((name) => (
         <button key={name ?? ""} type="button" aria-pressed={viewing === name} onClick={() => onPick(name)}>{name ?? "Together"}</button>
       ))}
@@ -234,7 +241,7 @@ function WhoToggle({ names, viewing, onPick }: { names: string[]; viewing: strin
 /** The same choice for more names than sit side by side. */
 function WhoSelect({ names, viewing, onPick }: { names: string[]; viewing: string | null; onPick: (name: string | null) => void }) {
   return (
-    <select className="who-select" aria-label="Whose money to show" value={viewing ?? ""} onChange={(e) => onPick(e.target.value || null)}>
+    <select className="who-select" aria-label="Whose money to show" aria-description={NOT_A_PERMISSION} title={NOT_A_PERMISSION} value={viewing ?? ""} onChange={(e) => onPick(e.target.value || null)}>
       <option value="">Together</option>
       {names.map((name) => <option key={name} value={name}>{name}</option>)}
     </select>

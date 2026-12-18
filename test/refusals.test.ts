@@ -99,32 +99,33 @@ test("no form's refusal repeats what was typed or what the file held", async () 
   }
 });
 
-test("after a body that was too large, the next request on the same connection is answered at once", async () => {
+test("after a body that was too large, the connection is closed, and the next request is answered at once on a new one", async () => {
   const h = household("large.db");
   const server = await startServer({ port: 0, dbPath: h.path });
   const port = Number(new URL(server.url).port);
   const agent = new Agent({ keepAlive: true, maxSockets: 1 });
   const ask = (method: string, path: string, body?: string) =>
-    new Promise<{ status: number; port: number; ms: number }>((done, fail) => {
+    new Promise<{ status: number; port: number; ms: number; connection: string | undefined }>((done, fail) => {
       const began = performance.now();
       const req = request({ host: "127.0.0.1", port, method, path, agent, headers: body === undefined ? {} : { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) } }, (res) => {
         const from = res.socket.localPort!;
-        res.resume().on("end", () => done({ status: res.statusCode!, port: from, ms: performance.now() - began }));
+        res.resume().on("end", () => done({ status: res.statusCode!, port: from, ms: performance.now() - began, connection: res.headers.connection }));
       });
       req.on("error", fail).end(body);
     });
   try {
-    const first = await ask("GET", "/api/budgets");
     // Past the small limit, and past the one for files, where most of it is still on its way when it is refused.
     for (const [path, size] of [["/api/budgets", 200_000], ["/api/people", 5_000_000], [`/api/accounts/${h.checking}/import`, 20_000_000]] as const) {
+      const before = await ask("GET", "/api/budgets");
       const big = await ask("POST", path, JSON.stringify({ pad: "x".repeat(size) }));
-      assert.equal(big.status, 413, path);
+      // Node reads none of the rest: the answer closes the connection, at this entrance too.
+      assert.deepEqual([big.status, big.port, big.connection], [413, before.port, "close"], path);
       const next = await ask("GET", "/api/budgets");
-      assert.deepEqual([next.status, next.port], [200, first.port], `${path}: the same connection carries on`);
+      assert.deepEqual([next.status, next.port !== before.port], [200, true], `${path}: a new connection`);
       assert.ok(next.ms < 1500, `${path}: the next request took ${Math.round(next.ms)} ms`);
-      // A change goes through as well, not just a read.
+      // A change goes through as well, not just a read, and that connection carries on.
       const change = await ask("POST", "/api/budgets", JSON.stringify({ category: "Dining", monthly_cents: 30000 }));
-      assert.deepEqual([change.status, change.port, change.ms < 1500], [200, first.port, true], path);
+      assert.deepEqual([change.status, change.port, change.ms < 1500], [200, next.port, true], path);
     }
   } finally {
     agent.destroy();

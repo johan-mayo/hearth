@@ -297,8 +297,8 @@ export interface BudgetStatus extends Budget {
 }
 /** What GET /api/budgets answers: what the editor opens on. A category is spelled the same in all three. */
 export interface BudgetChoices { budgets: Budget[]; suggestions: { category: string; monthly_cents: number }[]; categories: string[] }
-/** What POST /api/budgets answers: the budget now, and before, null for none. */
-export interface BudgetChange { category: string; monthly_cents: number | null; previous_cents: number | null }
+/** What POST /api/budgets answers: the budget now, and before, null for none. The receipt takes the change back; null if nothing changed, or it was an undo. */
+export interface BudgetChange { category: string; monthly_cents: number | null; previous_cents: number | null; receipt: string | null }
 
 /** One row of "Needs you". `lines` are names and counts; `goes_to` is an address of the app's own. */
 export interface Need {
@@ -312,9 +312,9 @@ export interface Need {
   write: false | ConfirmRequest;
 }
 export interface ConfirmRequest { action: "confirm_deposits"; month: string; payers: string[]; owner?: string }
-/** What POST /api/needs answers. `changed` is what undoing it sends back. */
-export interface DepositsConfirmed { confirmed: number; skipped: number; changed: { payer: string; kind: IncomeKind }[] }
-export interface DepositsUndone { undone: number; kept: number }
+/** What POST /api/needs answers. `receipt` is what undoing it sends back: null if nothing was confirmed. */
+export interface DepositsConfirmed { confirmed: number; skipped: number; receipt: string | null }
+export interface DepositsUndone { undone: number }
 export interface ChargeMark { transaction_id: number; acked: boolean }
 
 /** One of the bills and subscriptions that are kept. */
@@ -356,8 +356,8 @@ export interface Renewals {
   accounts: { id: number; name: string; owner: string }[];
   categories: string[];
 }
-/** What POST /api/recurring answers: the item as it is now, or null if it is not on the list. */
-export interface RenewalChange { id: number; item: RenewalItem | null }
+/** What POST /api/recurring answers: the item as it is now, or null if it is not on the list, and the receipt that undoing it sends back, if it can be. */
+export interface RenewalChange { id: number; item: RenewalItem | null; receipt: string | null }
 
 /** Shares not yet vested. Potential only: none of it is in net worth, a balance, or the holdings. */
 export interface Unvested {

@@ -144,8 +144,10 @@ export function readBatch(text: string): BatchResult {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { ok: false, errors: ["The file is not a batch: it should be one JSON object."] };
   const head = raw as Record<string, unknown>;
   // Said first and plainly, because a newer writer is the likeliest reason for everything else to fail.
-  if (head.format !== BATCH_FORMAT) return { ok: false, errors: [`Not a ${BATCH_FORMAT} file (format is "${clip(head.format)}").`] };
-  if (head.version !== BATCH_VERSION) return { ok: false, errors: [`Batch version ${clip(head.version)} is not supported; this Hearth reads version ${BATCH_VERSION}.`] };
+  // Neither repeats what the file says unless it is a version number: whatever wrote it may have put anything there, a token included.
+  if (head.format !== BATCH_FORMAT) return { ok: false, errors: [`Not a ${BATCH_FORMAT} file: its format says something else.`] };
+  const version = typeof head.version === "number" && Number.isInteger(head.version) && head.version >= 0 && head.version < 1000 ? `version ${head.version}` : "That version";
+  if (head.version !== BATCH_VERSION) return { ok: false, errors: [`Batch ${version} is not supported; this Hearth reads version ${BATCH_VERSION}.`] };
 
   const parsed = schema.safeParse(raw);
   if (!parsed.success) {

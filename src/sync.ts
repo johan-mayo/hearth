@@ -9,8 +9,8 @@
 //     is noted for review and left exactly as it was. Categories and corrections made in the
 //     app are never overwritten.
 //   - Applying the same batch twice changes nothing the second time.
-import { createHash } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fchmodSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { basename, dirname, join } from "node:path";
 import { type Batch, type FeedAccount, type FeedTransaction, MAX_BATCH_BYTES, readBatch } from "./batch.ts";
@@ -634,6 +634,52 @@ export function applyBatch(db: Db, batch: Batch, file: string | null = null, aga
  */
 export function inboxDir(database: string = dbPath()): string {
   return process.env.FIN_INBOX || join(dirname(database), "inbox");
+}
+
+/**
+ * Puts one batch, given as its text, in the inbox for `fin sync` or the app to apply: `fin inbox add`, for
+ * whoever can't write to the inbox, since it is Hearth's user's alone. Checked first, as a sync would check it:
+ * one that wouldn't be applied is refused and nothing is written. It arrives whole or not at all, under a name
+ * of its own, 0600, and never in place of a file already there.
+ */
+/** A batch being added that isn't all there yet: never applied, since it isn't `.json`. */
+const ADDING = /^\.adding-[0-9a-f]{12}\.partial$/;
+
+export function addToInbox(text: string, dir: string = inboxDir(), now = new Date()): { name: string; batch: Batch } {
+  if (Buffer.byteLength(text) > MAX_BATCH_BYTES) throw new Error(`The batch is larger than ${MAX_BATCH_BYTES / 1024 / 1024} MB. Send it as several batches. Nothing was added.`);
+  const read = readBatch(text);
+  if (!read.ok) throw new Error(`That isn't a usable batch. Nothing was added.\n  ${read.errors.join("\n  ")}`);
+  if (!existsSync(dirname(dir))) throw new Error("There is no database there yet. Nothing was added.");
+  if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { mode: 0o700 });
+  const info = lstatSync(dir);
+  if (!info.isDirectory()) throw new Error(`${dir} isn't a folder of its own (it is a link or a file). Nothing was added.`);
+  if (process.getuid && info.uid !== process.getuid()) throw new Error(`${dir} belongs to another user. Nothing was added.`);
+  if ((info.mode & 0o777) !== 0o700) chmodSync(dir, 0o700); // as the backups folder: this user's alone
+  // Left by one that was stopped half way: not touched until it is an hour old, in case it is still going.
+  for (const left of readdirSync(dir)) {
+    if (!ADDING.test(left)) continue;
+    const at = lstatSync(join(dir, left), { throwIfNoEntry: false });
+    if (at?.isFile() && Date.now() - at.mtimeMs > 3_600_000) rmSync(join(dir, left), { force: true });
+  }
+  const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const name = `added-${stamp}-${randomBytes(4).toString("hex")}.json`;
+  const partial = join(dir, `.adding-${randomBytes(6).toString("hex")}.partial`);
+  try {
+    const fd = openSync(partial, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try {
+      fchmodSync(fd, 0o600); // whatever the umask
+      const bytes = Buffer.from(text, "utf8");
+      // A write may take only part of what it is given: go on until all of it is down.
+      for (let done = 0; done < bytes.length;) done += writeSync(fd, bytes, done, bytes.length - done);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    linkSync(partial, join(dir, name)); // fails rather than replace one already there
+  } finally {
+    rmSync(partial, { force: true });
+  }
+  return { name, batch: read.batch };
 }
 
 export interface SyncResult {

@@ -4,7 +4,7 @@
 // answering "Remove it", and by Undo. Every name here came from a bank or a person, and is shown as text.
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { toCents } from "../../src/money.ts";
-import { send, type BudgetChange, type BudgetChoices, type BudgetStatus, type Overview } from "./api.ts";
+import { Refused, send, type BudgetChange, type BudgetChoices, type BudgetStatus, type Overview } from "./api.ts";
 import { listed, money, moneyAuto, moneyExact, plural } from "./format.ts";
 import { buildRoute, transactionsHref, type Topic } from "./route.ts";
 import { Sheet } from "./setup.tsx";
@@ -79,24 +79,26 @@ const changed = (c: BudgetChange) => {
 const saidOf = (changes: BudgetChange[]) => (changes.length === 1 ? `${changed(changes[0]!)}.` : `${plural(changes.length, "budget")} saved: ${listed(changes.map((c) => `${c.category} ${moneyAuto(c.monthly_cents ?? 0)}`), 4)}.`);
 const setTo = (category: string, monthly_cents: number | null) => send<BudgetChange>("POST", "api/budgets", { category, monthly_cents });
 
-/** Keeps what was last changed, and puts it back when asked. `version` goes up whenever a budget changes, for whoever has them on show. */
+/** Keeps what was last changed, and has it taken back when asked: the server knows what each budget was, and goes by the receipt. `version` goes up whenever a budget changes, for whoever has them on show. */
 export function useBudgetNote(onChanged: () => void) {
   const [note, setNote] = useState<BudgetNote | null>(null);
   const [busy, setBusy] = useState(false);
   const [version, setVersion] = useState(0);
   const moved = useCallback(() => { setVersion((v) => v + 1); onChanged(); }, [onChanged]);
-  const saved = (changes: BudgetChange[]) => { if (changes.length) { setNote({ text: saidOf(changes), undo: changes }); moved(); } };
+  const saved = (changes: BudgetChange[]) => { if (changes.length) { setNote({ text: saidOf(changes), undo: changes.filter((c) => c.receipt !== null) }); moved(); } };
   const undo = async () => {
     if (!note || busy) return;
     setBusy(true);
-    // The last change first, and each one struck off as it is put back, so that stopping half way leaves only what is still to do.
-    let left = [...note.undo];
-    try {
-      for (const c of [...left].reverse()) { await setTo(c.category, c.previous_cents); left = left.filter((x) => x !== c); }
-      setNote({ text: `Undone: ${listed(note.undo.map((c) => (c.previous_cents === null ? `${c.category} has no budget` : `${c.category} is back to ${moneyAuto(c.previous_cents)} a month`)), 4)}.`, undo: [] });
-    } catch (err) {
-      setNote({ ...note, undo: left, error: (err as Error).message });
+    // Each is struck off as it is taken back. One that is refused, because it has been changed again since, doesn't hold up the rest.
+    const back: BudgetChange[] = [], left: BudgetChange[] = [];
+    let error: string | undefined;
+    for (const c of note.undo) {
+      try { back.push(await send<BudgetChange>("POST", "api/budgets", { category: c.category, receipt: c.receipt })); } catch (err) {
+        left.push(c);
+        error ??= err instanceof Refused ? `${c.category}: ${err.message}` : (err as Error).message;
+      }
     }
+    setNote(error !== undefined ? { ...note, undo: left, error } : { text: `Undone: ${listed(back.map((c) => (c.monthly_cents === null ? `${c.category} has no budget` : `${c.category} is back to ${moneyAuto(c.monthly_cents)} a month`)), 4)}.`, undo: [] });
     setBusy(false);
     moved();
   };

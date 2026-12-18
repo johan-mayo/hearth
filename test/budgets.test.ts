@@ -1,18 +1,21 @@
 // Budgets (src/budgets.ts): the table they are kept in, how a month stands against them, what is
 // suggested, and the one address that changes them. Made-up households in throwaway databases.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { MAX_BUDGETS, MAX_BUDGET_CENTS, NEAR_PERCENT, budgetMonths, budgetStatus, budgetSuggestions, clearBudget, listBudgets, setBudget } from "../src/budgets.ts";
+import { MAX_BUDGETS, MAX_BUDGET_CENTS, NEAR_PERCENT, budgetMonths, budgetStatus, budgetSuggestions, changeBudget, clearBudget, listBudgets, setBudget } from "../src/budgets.ts";
 import { type Db, openDb, openReadOnly } from "../src/db.ts";
 import { addAccount, addPerson } from "../src/ledger.ts";
+import { changeNeeds } from "../src/needs.ts";
 import { monthOverview } from "../src/overview.ts";
 import { rawQuery } from "../src/queries.ts";
+import { isReceipt, newReceipt } from "../src/receipt.ts";
+import { changeRecurring } from "../src/recurring-actions.ts";
 import { startServer } from "../src/server.ts";
 import { recurringModel, spendingBreakdown } from "../src/spending.ts";
 import { transactionPage } from "../src/transactions.ts";
@@ -42,8 +45,8 @@ function household() {
   return { db, path, joint, alex, spend, status, one };
 }
 const budgets = (db: Db) => db.prepare("SELECT category, monthly_cents, set_at FROM budgets ORDER BY category").all().map((r) => ({ ...r }));
-/** Every row of every table but the budgets. */
-const everything = (db: Db) => all(db, schema(db).filter((t) => t.type === "table" && t.name !== "budgets").map((t) => t.name));
+/** Every row of every table but the budgets, and what there was before the last change to each. */
+const everything = (db: Db) => all(db, schema(db).filter((t) => t.type === "table" && t.name !== "budgets" && t.name !== "budget_undos").map((t) => t.name));
 
 // ── The table ────────────────────────────────────────────────────────────────
 
@@ -78,10 +81,11 @@ test("the budgets table is added to a new database and to one from before it, an
   assert.deepEqual([version(again), schema(again), budgets(again), all(again, tables)], [reached, schema(fresh), kept, was]);
   again.close();
   fresh.close();
-  // A copy of Hearth from before budgets still opens the file, and leaves them alone.
-  const back = open(path);
-  assert.deepEqual([version(back), budgets(back)], [reached, kept]);
-  back.close();
+  // A copy of Hearth from before budgets won't run on the file: it says the database is from a later
+  // release, and changes nothing (src/db.ts, SchemaNewer).
+  const bytes = readFileSync(path);
+  assert.throws(() => open(path), new RegExp(`^Error: This database has schema version ${reached}, and this Hearth knows only up to 12: .* Nothing was changed\\.`));
+  assert.deepEqual(readFileSync(path), bytes);
 });
 
 test("the table itself refuses an amount that is not more than nothing, and a second budget for the same category", () => {
@@ -133,6 +137,161 @@ test("sixty budgets at most: one more is refused, and those there can still be c
 });
 
 // ── How a month stands ───────────────────────────────────────────────────────
+
+// ── Undoing ──────────────────────────────────────────────────────────────────
+
+const LATE = { status: 409, message: "That can't be undone any more." };
+/** A household whose budgets are changed as the page changes them. `back` undoes a change by its receipt. */
+function changing() {
+  const h = household();
+  const set = (category: string, monthly_cents: number | null) => changeBudget(h.db, { category, monthly_cents });
+  const back = (change: { category: string; receipt: string | null }) => changeBudget(h.db, { category: change.category, receipt: change.receipt });
+  const undos = () => h.db.prepare("SELECT * FROM budget_undos ORDER BY rowid").all() as { category: string; receipt: string }[];
+  return { ...h, set, back, undos };
+}
+
+test("an undo puts back the budget that was kept, exactly as it was: new, changed or removed", () => {
+  const h = changing();
+  const made = h.set("Dining", 25000);
+  assert.ok(isReceipt(made.receipt));
+  assert.deepEqual(h.back(made), { category: "Dining", monthly_cents: null, previous_cents: 25000, receipt: null });
+  assert.deepEqual(budgets(h.db), []);
+
+  // When it was set is put back with it, and so is its spelling.
+  h.db.prepare("INSERT INTO budgets (category, monthly_cents, set_at) VALUES ('Dining', 25000, '2026-01-02 03:04:05')").run();
+  const was = budgets(h.db);
+  assert.deepEqual(h.back(h.set("DINING", 30000)), { category: "Dining", monthly_cents: 25000, previous_cents: 30000, receipt: null });
+  assert.deepEqual(budgets(h.db), was);
+  const removed = h.set("dining", null);
+  assert.deepEqual(budgets(h.db), []);
+  assert.deepEqual(h.back({ ...removed, category: " dINING " }), { category: "Dining", monthly_cents: 25000, previous_cents: null, receipt: null });
+  assert.deepEqual(budgets(h.db), was);
+  assert.deepEqual(h.undos(), []);
+  // Removing what isn't there changes nothing, so there is nothing to undo.
+  assert.equal(h.set("Gas", null).receipt, null);
+  assert.deepEqual(h.undos(), []);
+});
+
+test("an undo works once, for its own category, and not after any later change to it", () => {
+  const h = changing();
+  h.set("Dining", 25000);
+  const first = h.set("Dining", 30000), gas = h.set("Gas", 10000);
+  // Not another's receipt, a made-up one, or its own twice.
+  for (const receipt of [gas.receipt, newReceipt(), `${first.receipt!.slice(0, -1)}${first.receipt!.endsWith("A") ? "E" : "A"}`]) assert.throws(() => h.back({ category: "Dining", receipt }), LATE);
+  assert.throws(() => h.back({ category: "Groceries", receipt: first.receipt }), LATE);
+  assert.equal(budgetOf("Dining"), 30000);
+  h.back(first);
+  assert.equal(budgetOf("Dining"), 25000);
+  assert.throws(() => h.back(first), LATE);
+  // Changing Dining never touched the receipt for Gas.
+  h.back(gas);
+  assert.equal(budgetOf("Gas"), undefined);
+
+  // Whatever the later change was: another amount, the same one again, a removal, one not made on the page, or an undo.
+  const later: [string, () => unknown][] = [
+    ["another amount", () => h.set("dining", 41000)], ["the same amount", () => h.set("Dining", 40000)], ["removed", () => h.set("Dining", null)],
+    ["set elsewhere", () => setBudget(h.db, "DINING", 42000)], ["removed elsewhere", () => clearBudget(h.db, "dining")], ["undone", () => h.back(h.set("Dining", 43000))],
+  ];
+  for (const [what, change] of later) {
+    const old = h.set("Dining", 40000);
+    change();
+    const now = budgets(h.db);
+    assert.throws(() => h.back(old), LATE, what);
+    assert.deepEqual(budgets(h.db), now, what);
+  }
+  // Nor is one for a budget that has been removed and made again.
+  const removed = h.set("Dining", 100) && h.set("Dining", null);
+  h.set("Dining", 200);
+  assert.throws(() => h.back(removed), LATE);
+  assert.equal(budgetOf("Dining"), 200);
+  function budgetOf(category: string) { return listBudgets(h.db).find((b) => b.category === category)?.monthly_cents; }
+});
+
+test("an undo is refused once the budget has been changed by anything else, whatever was changed and even if nothing voided the receipt", () => {
+  const writes: [string, number | null, string][] = [
+    ["the amount", 30000, "UPDATE budgets SET monthly_cents = 30001"], ["only when", 30000, "UPDATE budgets SET set_at = '2031-01-01 00:00:00'"], ["only the spelling", 30000, "UPDATE budgets SET category = 'DINING'"],
+    ["gone", 30000, "DELETE FROM budgets"], ["there again", null, "INSERT INTO budgets (category, monthly_cents) VALUES ('dining', 25000)"],
+  ];
+  for (const [what, cents, sql] of writes) {
+    const h = changing();
+    h.set("Dining", 25000);
+    const done = h.set("Dining", cents);
+    h.db.exec(sql);
+    const now = [budgets(h.db), h.undos()];
+    assert.throws(() => h.back(done), LATE, what);
+    assert.deepEqual([budgets(h.db), h.undos()], now, what);
+  }
+});
+
+test("a category has one budget whatever its capitals, by the table's own rule, so what an undo puts back replaces and never joins", () => {
+  const h = changing();
+  const unique = h.db.prepare("SELECT i.name FROM pragma_index_list('budgets') l JOIN pragma_index_xinfo(l.name) i WHERE l.[unique] = 1 AND i.key = 1 AND i.coll = 'NOCASE'").all();
+  assert.deepEqual(unique.map((r) => r.name), ["category"]);
+  h.db.prepare("INSERT INTO budgets (category, monthly_cents, set_at) VALUES ('Dining', 25000, '2026-01-02 03:04:05')").run();
+  const was = budgets(h.db);
+  assert.throws(() => h.db.prepare("INSERT INTO budgets (category, monthly_cents) VALUES ('dINING', 1)").run(), /UNIQUE/);
+  h.set("Dining", null);
+  const made = h.set("DINING", 30000); // removed, and made again under another spelling
+  assert.deepEqual(h.back(made).monthly_cents, null);
+  h.db.prepare("INSERT INTO budgets (category, monthly_cents, set_at) VALUES ('Dining', 25000, '2026-01-02 03:04:05')").run();
+  h.back(h.set("dining", 40000));
+  assert.deepEqual(budgets(h.db), was);
+});
+
+test("no amount is taken from an undo, and one that isn't a receipt is refused", () => {
+  const h = changing();
+  h.set("Dining", 25000);
+  const { receipt } = h.set("Dining", 30000);
+  const now = budgets(h.db);
+  const only = { status: 400, message: "To undo a change, send its category and its receipt, and nothing else." };
+  for (const extra of [{ monthly_cents: 1 }, { monthly_cents: null }, { previous_cents: 1 }, { was_monthly_cents: 1 }]) assert.throws(() => changeBudget(h.db, { category: "Dining", receipt, ...extra }), only);
+  for (const bad of [null, "", 5, true, [receipt], { receipt }, `${receipt} `, receipt!.slice(1)]) assert.throws(() => changeBudget(h.db, { category: "Dining", receipt: bad }), { status: 400, message: "Send the receipt that came with what is to be undone." }, JSON.stringify(bad));
+  assert.throws(() => changeBudget(h.db, { receipt }), { status: 400 });
+  assert.deepEqual(budgets(h.db), now);
+  h.back({ category: "Dining", receipt });
+  assert.equal(budgets(h.db)[0]!.monthly_cents, 25000);
+});
+
+test("an undo that fails half way changes nothing, and its receipt is still good, as with a change", () => {
+  const h = changing();
+  h.set("Dining", 25000);
+  const changed = h.set("Dining", 30000);
+  const now = [budgets(h.db), h.undos()];
+  // The receipt has been used up by the time the amount is refused.
+  h.db.exec("CREATE TRIGGER no_budget BEFORE INSERT ON budgets BEGIN SELECT RAISE(ABORT, 'stop here'); END");
+  assert.throws(() => h.back(changed), /stop here/);
+  assert.throws(() => h.set("Dining", 40000), /stop here/);
+  assert.deepEqual([budgets(h.db), h.undos()], now);
+  h.db.exec("DROP TRIGGER no_budget");
+  assert.equal(h.back(changed).monthly_cents, 25000);
+});
+
+test("a receipt for a budget is no good on the Recurring list or for deposits, nor theirs for a budget", () => {
+  const h = changing();
+  const budget = h.set("Dining", 25000);
+  const item = changeRecurring(h.db, { action: "add", name: "Example Club", amount_cents: 900, cadence: "monthly" }, TODAY);
+  const now = all(h.db);
+  assert.throws(() => h.back({ category: "Dining", receipt: item.receipt }), LATE);
+  assert.throws(() => changeRecurring(h.db, { action: "undo", id: item.id, receipt: budget.receipt }, TODAY), LATE);
+  assert.deepEqual(changeNeeds(h.db, { action: "undo_confirm_deposits", receipt: budget.receipt }, TODAY), { undone: 0 });
+  assert.deepEqual(all(h.db), now);
+});
+
+test("only the last sixty are kept, and undoing a removal can't make a sixty-first budget", () => {
+  const h = changing();
+  const made = Array.from({ length: MAX_BUDGETS }, (_, i) => h.set(`Category ${i}`, 100));
+  const removed = h.set("Category 0", null);
+  h.set("One more", 100);
+  assert.equal(h.undos().length, MAX_BUDGETS);
+  assert.throws(() => h.back(made[1]!), LATE); // the oldest gave way
+  assert.throws(() => h.back(removed), { status: 409, message: /^Hearth keeps 60 budgets at most/ });
+  assert.equal(listBudgets(h.db).length, MAX_BUDGETS);
+  // Refusing it didn't use it up.
+  h.set("One more", null);
+  assert.equal(h.back(removed).monthly_cents, 100);
+  for (const change of made.slice(2)) h.back(change);
+  assert.deepEqual(listBudgets(h.db).map((b) => b.category), ["Category 0", "Category 1"]);
+});
 
 test("close from 85% of a budget, over once past the whole of it, and not a cent before", () => {
   assert.equal(NEAR_PERCENT, 85);
@@ -348,15 +507,26 @@ test("/api/budgets: a GET saves nothing, a POST changes one budget, and nothing 
     assert.equal((await get()).status, 200);
     assert.deepEqual(stored(budgets), start);
 
-    // Set, change, remove, and put back: what it was comes back with each, and that is all undoing needs.
-    assert.deepEqual(await post({ category: "Housing", monthly_cents: 300000 }), { status: 200, body: { category: "Housing", monthly_cents: 300000, previous_cents: null } });
-    assert.deepEqual(await post({ category: "HOUSING", monthly_cents: 310000 }), { status: 200, body: { category: "Housing", monthly_cents: 310000, previous_cents: 300000 } });
-    assert.deepEqual(await post({ category: "Housing", monthly_cents: null }), { status: 200, body: { category: "Housing", monthly_cents: null, previous_cents: 310000 } });
-    assert.deepEqual(await post({ category: "Dining", monthly_cents: null }), { status: 200, body: { category: "Dining", monthly_cents: null, previous_cents: 25000 } });
-    assert.ok(!(await get()).body.budgets.some((b) => b.category === "Dining"));
-    assert.deepEqual(await post({ category: "Dining", monthly_cents: 25000 }), { status: 200, body: { category: "Dining", monthly_cents: 25000, previous_cents: null } });
-    const amounts = (rows: Record<string, unknown>[]) => rows.map(({ category, monthly_cents }) => [category, monthly_cents]);
-    assert.deepEqual(amounts(stored(budgets)), amounts(start));
+    // Set, change, remove, and put back: what it was comes back with each, and a receipt, which is all undoing needs.
+    const changes = async (body: object, expected: object) => {
+      const { status, body: { receipt, ...rest } } = await post(body);
+      assert.deepEqual({ status, ...rest }, { status: 200, ...expected });
+      assert.ok(isReceipt(receipt));
+      return receipt;
+    };
+    await changes({ category: "Housing", monthly_cents: 300000 }, { category: "Housing", monthly_cents: 300000, previous_cents: null });
+    const stale = await changes({ category: "HOUSING", monthly_cents: 310000 }, { category: "Housing", monthly_cents: 310000, previous_cents: 300000 });
+    await changes({ category: "Housing", monthly_cents: null }, { category: "Housing", monthly_cents: null, previous_cents: 310000 });
+    assert.deepEqual(await post({ category: "Housing", receipt: stale }), { status: 409, body: { error: LATE.message } });
+    const receipt = await changes({ category: "Dining", monthly_cents: null }, { category: "Dining", monthly_cents: null, previous_cents: 25000 });
+    const without = await get();
+    assert.ok(!without.body.budgets.some((b) => b.category === "Dining"));
+    assert.ok(!JSON.stringify(without.body).includes(receipt)); // a read never has one
+    assert.equal((await get(`?category=Dining&receipt=${receipt}`)).status, 200); // and never undoes anything
+    assert.deepEqual(stored(budgets), start.filter((b) => b.category !== "Dining"));
+    assert.deepEqual(await post({ category: "Dining", receipt }), { status: 200, body: { category: "Dining", monthly_cents: 25000, previous_cents: null, receipt: null } });
+    assert.equal((await post({ category: "Dining", receipt })).status, 409);
+    assert.deepEqual(stored(budgets), start);
 
     // A budget under a name no transaction has is listed, and says so, and comes back as the text it is.
     for (const name of ["<img src=x onerror=alert(1)>", "100%", "Café \u{1F35C}"]) {
@@ -374,6 +544,7 @@ test("/api/budgets: a GET saves nothing, a POST changes one budget, and nothing 
       [{ category: "Dining", monthly_cents: MARK }, 400], [{ category: "Dining", monthly_cents: [MARK] }, 400], [{ category: "Dining" }, 400], [{ category: "Dining", monthly_cents: 100, [MARK]: 1 }, 400], [{ category: "Dining", monthly_cents: null, month: MARK }, 400],
       [{ monthly_cents: 100 }, 400], [{ monthly_cents: null }, 400], [{}, 400], [{ category: MARK + "x".repeat(5000), monthly_cents: 100 }, 400], [{ category: `${MARK}\n`.repeat(2), monthly_cents: 100 }, 400], [{ category: `${MARK}\u0000`, monthly_cents: 100 }, 400],
       [{ category: { [MARK]: 1 }, monthly_cents: 100 }, 400], [{ category: "Transfer", monthly_cents: 100 }, 400],
+      [{ category: "Dining", receipt: MARK }, 400], [{ category: "Dining", receipt: "A".repeat(43), [MARK]: 1 }, 400], [{ category: MARK, receipt: "A".repeat(43) }, 409],
       [`{"category": "${MARK}"`, 400], [`["${MARK}"]`, 400], ["null", 400], ["", 400],
       [{ category: "Dining", monthly_cents: 100, pad: MARK + "x".repeat(40_000_000) }, 413],
     ];
@@ -384,7 +555,7 @@ test("/api/budgets: a GET saves nothing, a POST changes one budget, and nothing 
       assert.ok(!JSON.stringify(res.body).includes("Mallory"), JSON.stringify(res.body));
       said.add(res.body.error as string);
     }
-    assert.ok(said.size <= 8, [...said].join("\n"));
+    assert.ok(said.size <= 11, [...said].join("\n"));
     for (const month of ["2026-13", "2026-1", "", MARK, `${MONTH}-01`, "%3Cscript%3E"]) assert.deepEqual(await get(`?month=${month}`), { status: 400, body: { error: "The month must be given as YYYY-MM." } }, month);
 
     // Who may ask, and how: the same gate as every other change.

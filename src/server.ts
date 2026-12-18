@@ -1,21 +1,20 @@
-// Local web server: JSON for the UI under /api, and the built UI (web/dist) for everything else.
-// One origin for both, and the place to add a proxy later. Binds to this machine only.
-// Reading uses a handle SQLite refuses writes on. The few routes that set accounts up open a
-// second, writable handle for the length of one request. Every request, reading or writing, passes
-// one gate first (`admit`): that is where a login check would go if this is ever reached from elsewhere.
-// Routes: GET /api/month[/YYYY-MM] (everything the page shows for a month; its `home` is what the Overview leads with,
-// worked out from the rest and only ever read), GET /api/transactions (a read, and only ever a GET), POST /api/accounts, PATCH /api/accounts/:id, POST /api/accounts/:id/import (transactions),
-// POST /api/accounts/:id/positions (holdings), GET /api/budgets (the budgets, what each category usually comes to, and the
-// categories there are to choose from; it saves nothing) and POST /api/budgets (sets one category's budget, or removes it),
-// POST /api/needs (confirms new deposits as guessed, or marks an unusual charge as fine, and undoes either),
-// GET /api/recurring (the bills and subscriptions that are kept, and what is suggested for them) and POST /api/recurring
-// (one change to that list).
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+// Local web server: JSON for the UI under /api, and the built UI (web/dist) for everything else. It binds to this
+// machine only: at one port for this machine, with no sign-in, and, if one is set up, at a second for other devices,
+// which Tailscale Serve passes on. Every request at either passes one gate first (`admit`, src/gate.ts).
+// Reading uses a handle SQLite refuses writes on. The few routes that change something open a second, writable handle
+// for the length of one request. What is answered under /api, and by which method, is in src/routes.ts.
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
+import { type Access, AccessRefused, cantListen, type Listen, lastLook, readAccess, refuseUnbuilt, type Remote } from "./access.ts";
+import { OLD_AFTER_MS, newestBackup } from "./backup.ts";
 import { budgetsRequest, changeBudget } from "./budgets.ts";
-import { type Db, inTransaction, openDb, openReadOnly } from "./db.ts";
+import { type Db, SchemaNewer, dbPath, inTransaction, openDb, openReadOnly } from "./db.ts";
+import { DEMO_MARKER } from "./demo-path.ts";
 import { faultForLog } from "./fault.ts";
+import { checkServe, TAILSCALE } from "./funnel.ts";
+import { admit, refusalLog } from "./gate.ts";
+import { checkOnlyHere } from "./only-here.ts";
 import { today } from "./money.ts";
 import { changeNeeds } from "./needs.ts";
 import { monthOverview } from "./overview.ts";
@@ -23,18 +22,16 @@ import { people } from "./queries.ts";
 import { changeRecurring } from "./recurring-actions.ts";
 import { recurringRequest } from "./recurring.ts";
 import { applyInbox, changeSync, syncState } from "./setup.ts";
+import { type RouteName, routeFor } from "./routes.ts";
 import { inboxDir } from "./sync.ts";
 import { transactionsRequest } from "./transactions.ts";
-import { RequestError, changeAccount, changeMerchant, changeVesting, merchantDetail, createAccount, createAccounts, importAccountCsv, importAccountPositions, importAccountVesting, payStub, saveHousehold } from "./setup.ts";
+import { RequestError, changeAccount, changeMerchant, changeVesting, merchantDetail, createAccount, createAccounts, importAccountCsv, importAccountPositions, importAccountVesting, payStub, previewPayStub, saveHousehold } from "./setup.ts";
 
 const STATIC_ROOT = resolve(import.meta.dirname, "../web/dist");
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
   ".json": "application/json", ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2",
 };
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
-/** Addresses to listen on that only this machine can reach. */
-const isLoopbackAddress = (host: string) => host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host);
 
 /**
  * Sent with every response. The page may load scripts, styles and data only from this server,
@@ -47,74 +44,69 @@ const SECURITY_HEADERS = {
   "referrer-policy": "no-referrer",
   "cross-origin-resource-policy": "same-origin",
 };
-const REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * How long a request may take to arrive. Its headers have 30 seconds, or 10 at the remote entrance, where they decide who
+ * is asking and so come from anybody. Then a body has 30 seconds in all, except for a file: that may take 120 seconds in
+ * all, as long as it never stops for 30. Node has one limit for the whole of a request, so that is the longest of them,
+ * and Hearth times each body itself.
+ */
+export interface Timing { headers: number; remoteHeaders: number; body: number; fileIdle: number; fileTotal: number }
+const TIMING: Timing = { headers: 30_000, remoteHeaders: 10_000, body: 30_000, fileIdle: 30_000, fileTotal: 120_000 };
+/** Tailscale Serve keeps a connection it isn't using for 90 seconds. Hearth keeps it for longer, so that it never closes one just as a request is put on it. */
+const KEPT_FOR_A_PROXY_MS = 120_000;
+/** Everything a browser on Hearth's own page ever sends. The rest, OPTIONS above all, is turned down alike wherever it is sent, so no other site is told it may send more. */
+const METHODS = new Set(["GET", "HEAD", "POST", "PATCH"]);
 const MAX_BODY_BYTES = 64 * 1024;
-const MAX_CSV_BYTES = 8 * 1024 * 1024; // a few years of one account's transactions
+const MAX_FILE_BYTES = 8 * 1024 * 1024; // a few years of one account's transactions, or a PDF of up to 6 MB as base64
 /** How much more of a body that was too large is let in, to be thrown away, before the connection is dropped. */
 const MAX_DISCARDED_BYTES = 64 * 1024 * 1024;
 
+/** All the log says when a bank sync setting is changed: not which, to what, from where or by whom. */
+const SYNC_CHANGED = "A bank sync setting was changed.";
+
 function send(res: ServerResponse, status: number, body: string | Buffer, type = "text/plain; charset=utf-8"): void {
-  res.writeHead(status, { ...SECURITY_HEADERS, "content-type": type, "cache-control": "no-store" });
+  res.writeHead(status, { ...SECURITY_HEADERS, "content-type": type, "content-length": Buffer.byteLength(body), "cache-control": "no-store" });
   res.end(body);
 }
 const sendJson = (res: ServerResponse, status: number, body: unknown) => send(res, status, JSON.stringify(body), TYPES[".json"]);
 
 /**
- * The one gate every request passes, before anything is routed or read. A page on some other
- * site can make your browser send requests here, so:
- *
- *   - The address asked for must be this machine's own. A look-alike domain pointed at
- *     127.0.0.1 (DNS rebinding) arrives with its own name in Host, and is refused for reads as
- *     well as writes: otherwise that site's script could read everything this server shows.
- *   - A request that changes something, if it comes from a browser, must come from the UI this
- *     server served: by its Origin, and by what the browser itself reports in Sec-Fetch-Site.
- *
- * It is called from exactly one place. Checking who is asking (a session, a login) belongs here too.
- */
-function admit(req: IncomingMessage): void {
-  const host = (req.headers.host ?? "").toLowerCase();
-  if (!LOOPBACK.has(host.replace(/:\d+$/, ""))) throw new RequestError(403, "This app only answers at this machine's own address.");
-  if (req.method === "GET" || req.method === "HEAD") return;
-  const refuse = () => { throw new RequestError(403, "Changes are only accepted from the app running on this machine."); };
-  const origin = req.headers.origin;
-  if (origin !== undefined && (!URL.canParse(origin) || new URL(origin).host !== host)) refuse();
-  // A browser also says where a request was made from, and a page cannot forge it. It covers a
-  // write that arrives with no Origin. Only this app's own pages ("same-origin") and requests no
-  // page made ("none") may change anything: another site is out, and so is another program's
-  // page on a different port of this machine ("same-site"). Tools that are not browsers send
-  // nothing here, and are held to the checks above.
-  const site = req.headers["sec-fetch-site"];
-  if (site !== undefined && site !== "same-origin" && site !== "none") refuse();
-}
-
-/**
  * The request's body, up to `limit` bytes. One that is larger is refused as soon as it goes over, and
- * nothing more of it is kept; what is still arriving is let in and thrown away, so that the browser
- * reads the refusal and the connection is ready for its next request. (Walking away from a half-read
- * body instead left that next request waiting behind it for seconds.) A body with no end to it is cut
- * off, along with its connection.
+ * nothing more of it is kept: the refusal is sent and the connection closed behind it, at either
+ * entrance, so Node reads no more of it. (The page checks a file's size before sending it, since a
+ * browser cut off half way may show no reason.) One too slow to arrive is cut off the same way.
  */
-function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+export function readBody(req: IncomingMessage, limit: number, time: { idle: number; total: number }): Promise<Buffer> {
   return new Promise((done, refuse) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    let settled = false;
+    const stop = () => { settled = true; clearTimeout(total); clearTimeout(idle); };
+    // Too slow, or stopped: what has come is thrown away, and so is the connection, since the rest may still come.
+    const late = () => { stop(); refuse(new RequestError(408, "That took too long to arrive. Nothing was changed.", undefined, true)); };
+    const total = setTimeout(late, time.total);
+    let idle = setTimeout(late, time.idle);
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
+      // Answered already: what still comes is let in and thrown away, with no timer set again for it.
+      if (settled) return void (size > limit + MAX_DISCARDED_BYTES && req.socket.destroy());
+      clearTimeout(idle);
+      idle = setTimeout(late, time.idle);
       if (size <= limit) return void chunks.push(chunk);
       chunks.length = 0;
-      refuse(new RequestError(413, "That file is too large to send in one go."));
+      stop();
+      refuse(new RequestError(413, "That file is too large to send in one go.", undefined, true));
       if (size > limit + MAX_DISCARDED_BYTES) req.socket.destroy();
     });
-    req.on("end", () => done(Buffer.concat(chunks)));
+    req.on("end", () => { stop(); done(Buffer.concat(chunks)); });
     // Gone before it was all sent: there is no one left to answer, and the request still ends here.
-    for (const gone of ["close", "error"]) req.on(gone, () => refuse(new RequestError(400, "The request stopped before it was all sent.")));
+    for (const gone of ["close", "error"]) req.on(gone, () => { stop(); refuse(new RequestError(400, "The request stopped before it was all sent.")); });
   });
 }
 
 /** The request body as a JSON object. Insisting on JSON also rules out plain cross-site form posts. */
-async function readJson(req: IncomingMessage, limit = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
-  if (!(req.headers["content-type"] ?? "").startsWith("application/json")) throw new RequestError(415, "Send the request as JSON.");
-  const sent = await readBody(req, limit);
+async function readJson(req: IncomingMessage, limit: number, time: { idle: number; total: number }): Promise<Record<string, unknown>> {
+  const sent = await readBody(req, limit, time);
   let body: unknown;
   try {
     body = JSON.parse(sent.toString("utf8"));
@@ -125,18 +117,23 @@ async function readJson(req: IncomingMessage, limit = MAX_BODY_BYTES): Promise<R
   return body as Record<string, unknown>;
 }
 
-export function startServer(opts: { port?: number; host?: string; dbPath?: string } = {}) {
-  const host = opts.host || "127.0.0.1";
-  // There is no login. Listening anywhere but this machine hands everything to whoever can reach it.
-  // TODO(auth): once a login exists, HEARTH_ALLOW_NON_LOOPBACK=1 on its own must no longer be
-  // enough: refuse to start on a non-loopback address unless the login is switched on as well.
-  // The test for that is waiting as a todo in test/setup.test.ts.
-  if (!isLoopbackAddress(host)) {
-    if (process.env.HEARTH_ALLOW_NON_LOOPBACK !== "1") {
-      throw new Error(`Refusing to listen on ${host}: this app has no login, so it only listens on this machine (127.0.0.1). Set HEARTH_ALLOW_NON_LOOPBACK=1 to override.`);
-    }
-    console.warn(`WARNING: listening on ${host}. There is no login: anyone who can reach this address can read and change everything.`);
-  }
+/**
+ * Starts Hearth as the settings in the environment ask, or throws an AccessRefused before anything is opened.
+ */
+export function startServer(opts: { port?: number | string; host?: string; dbPath?: string } = {}) {
+  const access = readAccess({ ...process.env, HOST: opts.host, PORT: opts.port === undefined ? undefined : String(opts.port) });
+  refuseUnbuilt(access);
+  return serve(access, opts);
+}
+
+/** What a request asks of an address: its body (empty for a GET), its query, and the month or number in the address. */
+interface Asked { body: Record<string, unknown>; query: URLSearchParams; part: string | undefined; remote: boolean }
+
+/** The server itself, for settings that have been checked. Only `startServer` and tests call it. `web` is the built page, if it is not the usual one. */
+export function serve(access: Access, opts: { dbPath?: string; web?: string; timing?: Partial<Timing> } = {}) {
+  lastLook(access);
+  const timing = { ...TIMING, ...opts.timing };
+  const root = opts.web ?? STATIC_ROOT;
   openDb(opts.dbPath).close(); // create and migrate, then keep only a read-only handle
   const db = openReadOnly(opts.dbPath);
 
@@ -146,125 +143,109 @@ export function startServer(opts: { port?: number; host?: string; dbPath?: strin
     try {
       return inTransaction(writable, () => change(writable));
     } finally {
-      writable.close();
+      if (writable.isOpen) writable.close(); // see `notUndone`
     }
   };
 
   // The one folder bank sync reads from: the inbox that goes with this server's database. It is
   // fixed here, when the server starts; no request can name another.
   const inbox = inboxDir(opts.dbPath);
+  /** The time only, never where the backups are. The demo's made-up household has none and is never told so. */
+  const backupState = () => {
+    const demo = (db.prepare("SELECT value FROM settings WHERE key = ?").get(DEMO_MARKER.key) as { value: string } | undefined)?.value === DEMO_MARKER.value;
+    const newest = newestBackup(opts.dbPath ?? dbPath());
+    return { newest_at: newest?.toISOString() ?? null, old: !demo && (newest === null || Date.now() - newest.getTime() > OLD_AFTER_MS) };
+  };
   /** A writable handle with no transaction around the work, for work that commits in steps of its own. */
   const stepwise = <T>(work: (db: Db) => T): T => {
     const writable = openDb(opts.dbPath);
     try {
       return work(writable);
     } finally {
-      writable.close();
+      if (writable.isOpen) writable.close(); // see `notUndone`
     }
   };
 
-  async function api(req: IncomingMessage, res: ServerResponse, pathname: string, query: URLSearchParams): Promise<void> {
-    /** Whose view is asked for, as the household spells the name; everyone's if it is left out. */
-    const viewOf = (key: string): string | undefined => {
-      const asked = query.get(key);
-      const found = asked === null ? undefined : people(db).find((p) => p.name.toLowerCase() === asked.toLowerCase())?.name;
-      // Said without repeating the name: what was asked for is never written back into an answer.
-      if (asked !== null && found === undefined) throw new RequestError(404, "No one by that name is in the household.");
-      return found;
-    };
+  /**
+   * Whose view is asked for, as the household spells the name; everyone's if it is left out. It narrows what is
+   * shown and is not a permission: whoever may ask for one view may ask for any, and may change everything.
+   */
+  const viewOf = (query: URLSearchParams, key: string): string | undefined => {
+    const asked = query.get(key);
+    const found = asked === null ? undefined : people(db).find((p) => p.name.toLowerCase() === asked.toLowerCase())?.name;
+    // Said without repeating the name: what was asked for is never written back into an answer.
+    if (asked !== null && found === undefined) throw new RequestError(404, "No one by that name is in the household.");
+    return found;
+  };
+  const oneMonth = ({ query, part }: Asked) => monthOverview(db, part ?? today().slice(0, 7), today(), viewOf(query, "owner"));
+  /** A preview only reads, so it stays on the handle that cannot write. */
+  const imported = (run: typeof importAccountCsv | typeof importAccountPositions | typeof importAccountVesting) => ({ body, part }: Asked) =>
+    (body.commit === true ? write((w) => run(w, Number(part), body)) : run(db, Number(part), body));
 
-    const month = /^\/api\/month(?:\/(\d{4}-(?:0[1-9]|1[0-2])))?$/.exec(pathname);
-    if (month && req.method === "GET") {
-      // ?owner=Name narrows everything to one person's accounts and income.
-      return sendJson(res, 200, monthOverview(db, month[1] ?? today().slice(0, 7), today(), viewOf("owner")));
-    }
+  /** What each address does (src/routes.ts says what they are for). A GET is handed nothing it could write with. */
+  const answers: Record<RouteName, (asked: Asked) => unknown> = {
+    "GET /api/month": oneMonth,
+    "GET /api/month/:month": oneMonth,
+    "GET /api/transactions": ({ query }) => transactionsRequest(db, query, today().slice(0, 7)),
+    "GET /api/budgets": ({ query }) => budgetsRequest(db, query, today().slice(0, 7)),
+    "POST /api/budgets": ({ body }) => write((w) => changeBudget(w, body)),
+    // Rows of its own, never a change to a transaction.
+    "POST /api/needs": ({ body }) => write((w) => changeNeeds(w, body)),
+    "GET /api/recurring": ({ query }) => recurringRequest(db, today(), viewOf(query, "who")),
+    "POST /api/recurring": ({ body }) => write((w) => changeRecurring(w, body)),
+    "GET /api/merchant": ({ query }) => merchantDetail(db, query.get("key"), query.get("flow")),
+    "POST /api/merchant": ({ body }) => write((w) => changeMerchant(w, body)),
+    // Reading a PDF writes nothing, so it stays on the handle that cannot write.
+    "POST /api/paystub": ({ body }) => (body.file !== undefined && body.commit !== true ? previewPayStub(db, body) : write((w) => payStub(w, body))),
+    "GET /api/sync": () => syncState(db, inbox),
+    "GET /api/backup": () => backupState(),
+    // Applying the inbox commits batch by batch and moves each file as it goes, exactly as `fin sync` does,
+    // so it is not wrapped in one transaction: a refused batch must not undo the ones before it.
+    "POST /api/sync": ({ body, remote }) => {
+      if (body.apply !== undefined || body.auto !== undefined) return stepwise((w) => applyInbox(w, body, inbox));
+      // From another device, a change to how sync runs or what it feeds has to say it was asked about first.
+      const changed = write((w) => changeSync(w, body, inbox, remote));
+      if (body.dismiss === undefined) console.log(SYNC_CHANGED);
+      return changed;
+    },
+    "POST /api/people": ({ body }) => write((w) => saveHousehold(w, body)),
+    "POST /api/accounts": ({ body }) => write((w) => (body.accounts === undefined ? createAccount(w, body) : createAccounts(w, body.accounts))),
+    "PATCH /api/accounts/:id": ({ body, part }) => write((w) => changeAccount(w, Number(part), body)),
+    "POST /api/accounts/:id/import": imported(importAccountCsv),
+    "POST /api/accounts/:id/positions": imported(importAccountPositions),
+    "POST /api/accounts/:id/vesting": (asked) => (asked.body.file === undefined ? write((w) => changeVesting(w, Number(asked.part), asked.body)) : imported(importAccountVesting)(asked)),
+  };
 
-    // One month's transactions, a page at a time. A read on the handle that cannot write; any other method is a 405 below.
-    if (pathname === "/api/transactions" && req.method === "GET") return sendJson(res, 200, transactionsRequest(db, query, today().slice(0, 7)));
+  /** Whether a file is on its way in, at either entrance. */
+  let sending = false;
 
-    // Budgets: what the editor opens on, and one change at a time, made by someone pressing Save, Remove or Undo in it.
-    if (pathname === "/api/budgets" && req.method === "GET") return sendJson(res, 200, budgetsRequest(db, query, today().slice(0, 7)));
-    if (pathname === "/api/budgets" && req.method === "POST") {
-      const body = await readJson(req);
-      return sendJson(res, 200, write((w) => changeBudget(w, body)));
-    }
+  function api(req: IncomingMessage, res: ServerResponse, pathname: string, query: URLSearchParams, remote: Remote | null): Promise<void> {
+    const route = routeFor(req.method, pathname);
+    if (route === undefined) throw new RequestError(404, "Not found");
+    if (route === "other method") throw new RequestError(405, "That address doesn't accept this kind of request.");
+    if (req.method === "GET") return (async () => sendJson(res, 200, await answers[route.name]({ body: {}, query, part: route.part, remote: remote !== null })))();
 
-    // What can be settled in one press from what needs you, and taken back: rows of its own, never a change to a transaction.
-    if (pathname === "/api/needs" && req.method === "POST") {
-      const body = await readJson(req);
-      return sendJson(res, 200, write((w) => changeNeeds(w, body)));
-    }
-
-    // The Recurring list. ?who=Name is one person's view of it: what is theirs and what is joint.
-    if (pathname === "/api/recurring" && req.method === "GET") return sendJson(res, 200, recurringRequest(db, today(), viewOf("who")));
-    if (pathname === "/api/recurring" && req.method === "POST") {
-      const body = await readJson(req);
-      return sendJson(res, 200, write((w) => changeRecurring(w, body)));
-    }
-
-    // One merchant or payer: its history to look at, and how it should be classified from now on.
-    if (pathname === "/api/merchant" && req.method === "GET") return sendJson(res, 200, merchantDetail(db, query.get("key"), query.get("flow")));
-    if (pathname === "/api/merchant" && req.method === "POST") {
-      const body = await readJson(req);
-      return sendJson(res, 200, write((w) => changeMerchant(w, body)));
-    }
-
-    // A pay stub for one deposit: a PDF to read, the confirmed figures to record, or a stub to skip or take back.
-    if (pathname === "/api/paystub" && req.method === "POST") {
-      const body = await readJson(req, MAX_CSV_BYTES);
-      // Reading a PDF writes nothing, so it stays on the handle that cannot write.
-      return sendJson(res, 200, body.file !== undefined && body.commit !== true ? payStub(db, body) : write((w) => payStub(w, body)));
-    }
-
-    // Bank sync: what is waiting in the inbox, and the request to apply it or change how it runs.
-    // Like every write, the POST has passed the gate above (this machine's address, this app's own page).
-    if (pathname === "/api/sync" && req.method === "GET") return sendJson(res, 200, syncState(db, inbox));
-    if (pathname === "/api/sync" && req.method === "POST") {
-      const body = await readJson(req);
-      // Applying the inbox commits batch by batch and moves each file as it goes, exactly as `fin sync` does,
-      // so it is not wrapped in one transaction: a refused batch must not undo the ones before it.
-      return sendJson(res, 200, body.apply !== undefined || body.auto !== undefined ? stepwise((w) => applyInbox(w, body, inbox)) : write((w) => changeSync(w, body, inbox)));
-    }
-
-    if (pathname === "/api/people" && req.method === "POST") {
-      const body = await readJson(req);
-      return sendJson(res, 200, write((w) => saveHousehold(w, body)));
-    }
-
-    const account = /^\/api\/accounts(?:\/(\d+))?$/.exec(pathname);
-    if (account && !account[1] && req.method === "POST") {
-      const body = await readJson(req);
-      return sendJson(res, 201, write((w) => (body.accounts === undefined ? createAccount(w, body) : createAccounts(w, body.accounts))));
-    }
-    if (account?.[1] && req.method === "PATCH") {
-      const body = await readJson(req);
-      return sendJson(res, 200, write((w) => changeAccount(w, Number(account[1]), body)));
-    }
-
-    const importing = /^\/api\/accounts\/(\d+)\/(import|positions)$/.exec(pathname);
-    if (importing && req.method === "POST") {
-      const body = await readJson(req, MAX_CSV_BYTES);
-      const id = Number(importing[1]);
-      const run = importing[2] === "positions" ? importAccountPositions : importAccountCsv;
-      // A preview only reads, so it stays on the handle that cannot write.
-      return sendJson(res, 200, body.commit === true ? write((w) => run(w, id, body)) : run(db, id, body));
-    }
-
-    // Unvested shares: a file to preview or import, or a change typed in by hand.
-    const vesting = /^\/api\/accounts\/(\d+)\/vesting$/.exec(pathname);
-    if (vesting && req.method === "POST") {
-      const body = await readJson(req, MAX_CSV_BYTES);
-      const id = Number(vesting[1]);
-      if (body.file === undefined) return sendJson(res, 200, write((w) => changeVesting(w, id, body)));
-      return sendJson(res, 200, body.commit === true ? write((w) => importAccountVesting(w, id, body)) : importAccountVesting(db, id, body));
-    }
-
-    if (month || account || importing || vesting || pathname === "/api/transactions" || pathname === "/api/budgets" || pathname === "/api/needs" || pathname === "/api/recurring" || pathname === "/api/people" || pathname === "/api/merchant" || pathname === "/api/paystub" || pathname === "/api/sync") return sendJson(res, 405, { error: "That address doesn't accept this kind of request." });
-    sendJson(res, 404, { error: "Not found" });
+    // All that can be said from the headers is said before any of the body is read.
+    if (!(req.headers["content-type"] ?? "").startsWith("application/json")) throw new RequestError(415, "Send the request as JSON.");
+    const limit = route.rule.file ? MAX_FILE_BYTES : MAX_BODY_BYTES;
+    const length = req.headers["content-length"];
+    // Turned down before the body: the connection is closed after the answer, at either entrance, so Node doesn't read the body to be ready for another.
+    if (length !== undefined && Number(length) > limit) throw new RequestError(413, route.rule.file ? "That file is too large to send in one go." : "That request is too large.", undefined, true);
+    if (route.rule.file && sending) throw new RequestError(429, "Another file is being sent to Hearth. Try again when it is in.", undefined, true);
+    // A file has the whole of Hearth to itself, from either entrance, until it is answered or given up on.
+    if (route.rule.file) sending = true;
+    return (async () => {
+      try {
+        const body = await readJson(req, limit, route.rule.file ? { idle: timing.fileIdle, total: timing.fileTotal } : { idle: timing.body, total: timing.body });
+        sendJson(res, route.rule.status ?? 200, await answers[route.name]({ body, query, part: route.part, remote: remote !== null }));
+      } finally {
+        if (route.rule.file) sending = false;
+      }
+    })();
   }
 
   function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): void {
-    if (req.method !== "GET" && req.method !== "HEAD") return send(res, 405, "Only GET is served here.");
+    if (req.method !== "GET" && req.method !== "HEAD") throw new RequestError(405, "Only GET is served here.");
     let decoded: string;
     try {
       decoded = decodeURIComponent(pathname);
@@ -272,24 +253,35 @@ export function startServer(opts: { port?: number; host?: string; dbPath?: strin
       throw new RequestError(400, "That address is not valid.");
     }
     if (decoded.includes("\0")) throw new RequestError(400, "That address is not valid.");
-    if (!existsSync(STATIC_ROOT)) return send(res, 503, "The UI has not been built yet. Run: pnpm build");
-    let file = resolve(join(STATIC_ROOT, decoded));
-    const inside = file === STATIC_ROOT || file.startsWith(STATIC_ROOT + sep);
-    if (!inside || !existsSync(file) || statSync(file).isDirectory()) file = join(STATIC_ROOT, "index.html");
+    if (!existsSync(root)) return send(res, 503, "The UI has not been built yet. Run: pnpm build");
+    let file = resolve(join(root, decoded));
+    const inside = file === root || file.startsWith(root + sep);
+    if (!inside || !existsSync(file) || statSync(file).isDirectory()) file = join(root, "index.html");
     send(res, 200, readFileSync(file), TYPES[extname(file)] ?? "application/octet-stream");
   }
 
-  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    admit(req);
-    if (!URL.canParse(req.url ?? "/", "http://localhost")) throw new RequestError(400, "That address is not valid.");
-    const { pathname, searchParams } = new URL(req.url ?? "/", "http://localhost");
-    if (pathname.startsWith("/api/")) return api(req, res, pathname, searchParams);
-    serveStatic(req, res, pathname);
+  const note = refusalLog();
+  /** What can be settled from the headers is, at once: only a request that is let in and has somewhere to go is waited for. */
+  function handle(req: IncomingMessage, res: ServerResponse, remote: Remote | null): Promise<void> | void {
+    const url = URL.canParse(req.url ?? "/", "http://localhost") ? new URL(req.url ?? "/", "http://localhost") : undefined;
+    admit(req, url?.pathname, remote, note);
+    if (!METHODS.has(req.method ?? "")) throw new RequestError(405, "That address doesn't accept this kind of request.");
+    if (!url) throw new RequestError(400, "That address is not valid.");
+    if (url.pathname.startsWith("/api/")) return api(req, res, url.pathname, url.searchParams, remote);
+    serveStatic(req, res, url.pathname);
   }
 
   /** Whatever goes wrong with one request ends here, and never takes the server down with it. */
-  function fail(res: ServerResponse, err: unknown): void {
+  function fail(req: IncomingMessage, res: ServerResponse, err: unknown, remote: Remote | null): void {
     if (res.headersSent) return void res.end();
+    // Nobody from elsewhere goes on sending once they are turned down: Node would read all of the body first, however
+    // large, to be ready for the next request. (The page on this machine is let finish: see `readBody`.) Nor does anybody
+    // whose body was too slow: the rest of it may still be on the way.
+    if (remote !== null || (err instanceof RequestError && err.hangUp)) {
+      const { socket } = req;
+      res.setHeader("connection", "close");
+      res.once("finish", () => socket.destroy()); // as Node does after a "close", which isn't left to rest on that
+    }
     if (err instanceof RequestError) return sendJson(res, err.status, { error: err.message, ...err.details });
     // A fault of our own. The browser is told nothing about it, and the log gets the kind of error and
     // where in the code it came from. Its message is left out: the ledger's and the importers' can hold a
@@ -298,29 +290,89 @@ export function startServer(opts: { port?: number; host?: string; dbPath?: strin
     sendJson(res, 500, { error: "Something went wrong on this machine. The server's log says what kind of error it was and where in the code." });
   }
 
-  // Node looks for requests that are past their time every so often, so one is ended within 5 seconds of it.
-  const server = createServer({ connectionsCheckingInterval: 5000 }, (req, res) => {
-    handle(req, res).catch((err: unknown) => fail(res, err));
-  });
-  // How long a request may take to arrive, all of it and its headers. How long the answer takes is not counted.
-  server.requestTimeout = REQUEST_TIMEOUT_MS;
-  server.headersTimeout = REQUEST_TIMEOUT_MS;
-  // A request too malformed to parse, or too slow to arrive, gets a plain refusal instead of an unhandled error.
-  server.on("clientError", (err: NodeJS.ErrnoException, socket) => {
-    const headers = Object.entries({ ...SECURITY_HEADERS, "cache-control": "no-store", "content-length": "0", connection: "close" }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
-    if (socket.writable) socket.end(`HTTP/1.1 ${err.code === "ERR_HTTP_REQUEST_TIMEOUT" ? "408 Request Timeout" : "400 Bad Request"}\r\n${headers}\r\n`);
-    else socket.destroy();
-  });
+  /** One entrance: the local one, or the remote one that is handed here. They answer the same, and differ in who is let in. */
+  function entrance(remote: Remote | null): Server {
+    const answer = (req: IncomingMessage, res: ServerResponse): void => {
+      const failed = (err: unknown) => fail(req, res, err, remote);
+      try {
+        handle(req, res, remote)?.catch(failed);
+      } catch (err) {
+        failed(err);
+      }
+    };
+    // Node looks for requests that are past their time every so often, so one is ended within 5 seconds of it, or 1 at the remote entrance.
+    const server = createServer({ connectionsCheckingInterval: remote === null ? 5000 : 1000 }, answer);
+    // How long a request may take to arrive, all of it and its headers. How long the answer takes is not counted.
+    server.requestTimeout = timing.fileTotal;
+    server.headersTimeout = timing.headers;
+    if (remote !== null) {
+      server.headersTimeout = timing.remoteHeaders;
+      server.keepAliveTimeout = KEPT_FOR_A_PROXY_MS;
+      // Left to itself, Node answers a request that has Expect before anybody has looked at who sent it.
+      for (const asking of ["checkContinue", "checkExpectation"]) server.on(asking, answer);
+    }
+    // A request too malformed to parse, or too slow to arrive, gets a plain refusal instead of an unhandled error.
+    server.on("clientError", (err: NodeJS.ErrnoException, socket) => {
+      const headers = Object.entries({ ...SECURITY_HEADERS, "cache-control": "no-store", "content-length": "0", connection: "close" }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
+      if (socket.writable) socket.end(`HTTP/1.1 ${err.code === "ERR_HTTP_REQUEST_TIMEOUT" ? "408 Request Timeout" : "400 Bad Request"}\r\n${headers}\r\n`);
+      else socket.destroy();
+    });
+    return server;
+  }
 
-  return new Promise<{ url: string; close: () => void }>((ready) => {
-    server.listen(opts.port ?? 4780, host, () => {
-      const address = server.address() as { address: string; port: number };
-      ready({ url: `http://${address.address}:${address.port}`, close: () => { server.close(); db.close(); } });
+  const open: Server[] = [];
+  const close = () => { for (const server of open) server.close(); db.close(); };
+  const listen = (remote: Remote | null, at: Listen, settings: string) => new Promise<string>((ready, failed) => {
+    const server = entrance(remote);
+    server.once("error", () => failed(cantListen(settings)));
+    server.listen(at.port, at.host, () => {
+      open.push(server);
+      const { address, port } = server.address() as { address: string; port: number };
+      ready(`http://${address.includes(":") ? `[${address}]` : address}:${port}`);
     });
   });
+  /** Both entrances or neither: a Hearth that was told to have a sign-in doesn't run without it. */
+  return (async () => {
+    try {
+      const remoteUrl = access.remote && await listen(access.remote, access.remote.listen, "HEARTH_REMOTE_LISTEN");
+      return { url: await listen(null, access.local, "HOST and PORT"), remoteUrl, tailscale: access.remote?.mode === "tailscale", close };
+    } catch (err) {
+      close();
+      throw err;
+    }
+  })();
+}
+
+type Said = { warn: boolean; text: string }[];
+/**
+ * The checks made once Hearth is answering: that it answers on no other address of this computer, and in `tailscale`
+ * mode what Serve and Funnel are doing. Each is said when it is done, nothing waits on them, and neither can take Hearth
+ * down: one that fails says so. `with` is for tests.
+ */
+export function afterStart(started: { url: string; remoteUrl: string | null; tailscale: boolean }, with_: {
+  say?: { log: (text: string) => void; error: (text: string) => void }; onlyHere?: (ports: number[]) => Promise<Said>; serve?: typeof checkServe; tailscale?: string;
+} = {}): Promise<void> {
+  const say = with_.say ?? console;
+  const tell = (said: Said) => { for (const { warn, text } of said) (warn ? say.error : say.log)(text); };
+  const { url, remoteUrl, tailscale } = started;
+  const port = (u: string) => Number(new URL(u).port);
+  const checks = [(with_.onlyHere ?? checkOnlyHere)([url, remoteUrl].flatMap((u) => (u ? [port(u)] : []))).then(tell).catch(() => say.error("Couldn't finish checking that Hearth answers on no other address of this computer."))];
+  if (remoteUrl && tailscale) {
+    checks.push((with_.serve ?? checkServe)({ local: port(url), remote: port(remoteUrl) }, with_.tailscale ?? TAILSCALE).then(tell).catch(() => say.error("Couldn't finish checking Tailscale Serve and Funnel. Check with `tailscale serve status`: Funnel must be off.")));
+  }
+  return Promise.all(checks).then(() => {});
 }
 
 if (import.meta.main) {
-  const { url } = await startServer({ port: process.env.PORT ? Number(process.env.PORT) : undefined, host: process.env.HOST });
-  console.log(`Home finance running at ${url}`);
+  try {
+    const started = await startServer({ port: process.env.PORT, host: process.env.HOST });
+    console.log(`Home finance running at ${started.url}`);
+    if (started.remoteUrl) console.log(`Other devices sign in through Tailscale Serve, which is to pass them on to ${started.remoteUrl}`);
+    void afterStart(started);
+  } catch (err) {
+    if (!(err instanceof AccessRefused) && !(err instanceof SchemaNewer)) throw err;
+    console.error(err.message);
+    // 3 for a database from a later release: starting again won't help (RestartPreventExitStatus=3 in the unit).
+    process.exitCode = err instanceof SchemaNewer ? 3 : 1;
+  }
 }

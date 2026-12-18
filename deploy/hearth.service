@@ -1,0 +1,59 @@
+# Sample: /etc/systemd/system/hearth.service, root:root 0644. Hearth as a system service, run by a user of
+# its own. Before it, as root: make that user (no password, no login shell, in no other group), install a
+# release in /opt/hearth (README, "Running Hearth as a service"), and write the settings file below.
+# Then: systemctl daemon-reload; systemctl enable --now hearth; systemd-analyze security hearth
+#
+# systemd reads only whole-line comments: never put one after a value.
+
+[Unit]
+Description=Hearth, the household finance app
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=hearth
+Group=hearth
+# Makes /var/lib/hearth, Hearth's user's alone, 0700. The database, its backups and the inbox live in it.
+StateDirectory=hearth
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/
+# PATH is set so that pdftotext is /usr/bin's; tailscale is always called as /usr/bin/tailscale.
+Environment=FIN_DB=/var/lib/hearth/finance.db PATH=/usr/bin:/bin
+# HEARTH_AUTH, HEARTH_ORIGIN, HEARTH_ALLOWED_LOGINS. root:root 0600: systemd reads it before Hearth starts,
+# and Hearth's user can't read it back.
+EnvironmentFile=/etc/hearth/hearth.env
+# The release `current` points at when Hearth starts. Switching it changes nothing until a restart.
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /opt/hearth/current/src/server.ts
+Restart=on-failure
+RestartSec=5s
+# Hearth stops with 3 on a database changed by a later release (after a roll back): starting again won't help.
+RestartPreventExitStatus=3
+
+# What Hearth can't do. Check each by trying it, not by trusting this file.
+NoNewPrivileges=yes
+# No capabilities, and no AmbientCapabilities= either: its ports are above 1024.
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/hearth
+PrivateTmp=yes
+PrivateDevices=yes
+# Its two loopback ports, and the local socket tailscale talks to. Not AF_NETLINK: Hearth reads this
+# computer's addresses from /proc/net, which must stay readable, so no ProcSubset=pid.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallFilter=@system-service
+# For Hearth and the pdftotext it starts together. Set it after measuring.
+MemoryMax=1G
+# Not MemoryDenyWriteExecute=yes: Node's JavaScript compiler writes the code it runs, and stops under it.
+
+[Install]
+WantedBy=multi-user.target

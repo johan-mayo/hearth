@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { type Db, openDb, openReadOnly } from "../src/db.ts";
-import { updateAccount } from "../src/ledger.ts";
+import { removePerson, updateAccount, updatePerson } from "../src/ledger.ts";
 import { today } from "../src/money.ts";
 import { changeRecurring } from "../src/recurring-actions.ts";
 import { type RecurringEntry, recurringList } from "../src/recurring.ts";
@@ -27,11 +27,13 @@ function household() {
   h.monthly(1, 1500, "Sample Rent", "Housing");
   h.monthly(20, 12, "Samplecast", "Streaming", h.alex);
   const act = (action: string, fields: Record<string, unknown> = {}, day = TODAY) => changeRecurring(h.db, { action, ...fields }, day);
+  /** Undoes what `done` is the answer to. */
+  const back = (done: { id: number; receipt: string | null }, day = TODAY) => act("undo", { id: done.id, receipt: done.receipt }, day);
   const rows = () => everything(h.db, ["recurring_items"]).recurring_items as Record<string, unknown>[];
   const row = (id: number) => rows().find((r) => r.id === id)!;
-  const others = () => { const all = everything(h.db); delete all.recurring_items; delete all.recurring_nudges; return all; };
+  const others = () => { const all = everything(h.db); delete all.recurring_items; delete all.recurring_nudges; delete all.recurring_undos; return all; };
   const names = (who?: string) => { const l = recurringList(h.db, TODAY, who); return [l.bill.items, l.subscription.items, l.suggestions].map((list) => list.map((i) => i.name)); };
-  return { ...h, act, rows, row, others, names };
+  return { ...h, act, back, rows, row, others, names };
 }
 const refused = (status: number, message?: RegExp) => (err: unknown) => {
   const { status: got, message: said } = err as { status: number; message: string };
@@ -57,14 +59,13 @@ test("confirming a suggestion puts it on the list as it was suggested, turning o
   assert.deepEqual(h.names(), [["Sample Rent", "Samplecast"], [], []]);
   for (const merchant of ["samplecast", "sample rent", "nobody"]) assert.throws(() => h.act("confirm", { merchant }), refused(409));
 
-  for (const { id } of [rent, samplecast]) assert.deepEqual(h.act("undo", { id, of: "confirm" }), { id, item: null });
+  for (const done of [rent, samplecast]) assert.deepEqual(h.back(done), { id: done.id, item: null, receipt: null });
   assert.deepEqual(h.rows(), start);
 
   const off = h.act("dismiss", { merchant: "samplecast" });
   assert.equal(off.item, null);
   assert.deepEqual(h.names(), [[], [], ["Sample Rent"]]);
-  assert.throws(() => h.act("undo", { id: off.id, of: "confirm" }), refused(409));
-  h.act("undo", { id: off.id, of: "dismiss" });
+  h.back(off);
   assert.deepEqual(h.names(), [[], [], ["Sample Rent", "Samplecast"]]);
   assert.deepEqual(h.rows(), start);
   assert.deepEqual(h.others(), rest);
@@ -72,13 +73,15 @@ test("confirming a suggestion puts it on the list as it was suggested, turning o
 
 test("what has been changed since it was confirmed is not undone along with it", () => {
   const h = household();
-  const { id } = h.act("confirm", { merchant: "samplecast" });
+  const confirmed = h.act("confirm", { merchant: "samplecast" });
+  const { id } = confirmed;
   h.act("move", { id, section: "bill" });
-  assert.throws(() => h.act("undo", { id, of: "confirm" }), refused(409, /can't be undone/));
-  h.act("undo", { id: h.act("remove", { id }).id, of: "remove", status: "active" });
+  assert.throws(() => h.back(confirmed), refused(409, /can't be undone/));
+  const removed = h.act("remove", { id });
+  h.back(removed);
   assert.deepEqual(h.names()[0], ["Samplecast"]);
-  for (const what of ["dismiss", "remove"]) assert.throws(() => h.act("undo", { id, of: what, ...(what === "remove" && { status: "active" }) }), refused(409));
-  assert.throws(() => h.act("undo", { id: 999, of: "confirm" }), refused(404));
+  for (const done of [confirmed, removed]) assert.throws(() => h.back(done), refused(409));
+  assert.throws(() => h.back({ ...removed, id: 999 }), refused(404));
 });
 
 // ── By hand ──────────────────────────────────────────────────────────────────
@@ -215,10 +218,11 @@ test("pausing and cancelling take an item out of the totals and keep it on the l
   assert.throws(() => h.act("pause", { id }), refused(409));
   assert.throws(() => h.act("uncancel", { id }), refused(409));
   // Cancelled while it was paused, and back to paused again.
-  assert.deepEqual(pick(h.act("cancel", { id }).item, "status", "cancelled_on"), ["cancelled", TODAY]);
+  const cancelled = h.act("cancel", { id });
+  assert.deepEqual(pick(cancelled.item, "status", "cancelled_on"), ["cancelled", TODAY]);
   assert.throws(() => h.act("cancel", { id }), refused(409));
   assert.throws(() => h.act("resume", { id }), refused(409));
-  assert.deepEqual(pick(h.act("uncancel", { id, status: "paused" }).item, "status", "cancelled_on"), ["paused", null]);
+  assert.deepEqual(pick(h.back(cancelled).item, "status", "cancelled_on"), ["paused", null]);
   assert.deepEqual(pick(h.act("resume", { id }).item, "status", "next_charge_on"), ["active", "2026-12-20"]);
   assert.equal(total(), 1200);
   assert.throws(() => h.act("resume", { id }), refused(409));
@@ -246,19 +250,123 @@ test("taking off one that Hearth found turns it down, and undoing puts it back a
   for (const [before, status] of [[() => undefined, "active"], [() => h.act("pause", { id }), "paused"], [() => h.act("cancel", { id }), "cancelled"]] as const) {
     before();
     const was = h.row(id);
-    assert.equal(h.act("remove", { id }).item, null);
+    const removed = h.act("remove", { id });
+    assert.equal(removed.item, null);
     assert.deepEqual(h.names(), [[], [], ["Sample Rent"]]);
     for (const action of ["pause", "remove", "cancel", "move", "edit", "set_owner"]) assert.throws(() => h.act(action, { id, ...(action === "edit" && { amount_cents: 5 }) }), refused(404));
-    // It cannot come back as something it was not.
-    assert.throws(() => h.act("undo", { id, of: "remove", status: status === "cancelled" ? "active" : "cancelled" }), refused(409));
-    assert.throws(() => h.act("undo", { id, of: "remove" }), refused(400));
-    assert.equal(h.act("undo", { id, of: "remove", status }).item!.status, status);
-    assert.deepEqual({ ...h.row(id), updated_at: null }, { ...was, updated_at: null });
+    // It comes back as what it was, and nothing sent can say otherwise.
+    assert.throws(() => h.act("undo", { id, receipt: removed.receipt, status: "active" }), refused(400));
+    assert.equal(h.back(removed).item!.status, status);
+    assert.deepEqual(h.row(id), was);
   }
   // Nor beside another that has been added for the same charges since.
-  h.act("remove", { id });
+  const removed = h.act("remove", { id });
   h.act("add", { name: "Samplecast", amount_cents: 1200, cadence: "monthly" });
-  assert.throws(() => h.act("undo", { id, of: "remove", status: "cancelled" }), refused(409));
+  const now = h.rows();
+  assert.throws(() => h.back(removed), refused(409, /on the list already/));
+  assert.deepEqual(h.rows(), now);
+});
+
+// ── Undoing ──────────────────────────────────────────────────────────────────
+
+test("every change there is can be undone to the row as it was, once, and only with its own receipt", () => {
+  const seen = new Set<string>();
+  const FIRST: Record<string, string[]> = { resume: ["pause"], uncancel: ["pause", "cancel"], remove: ["cancel"] };
+  const changes: [string, object][] = [
+    ["edit", { amount_cents: 1599, cadence: "yearly", name: "Samplecast for two", owner: null, account_id: null, category: null }], ["move", { section: "bill" }], ["set_owner", { owner: "Alex" }],
+    ["pause", {}], ["resume", {}], ["cancel", {}], ["uncancel", {}], ["remove", {}],
+  ];
+  for (const [action, fields] of changes) {
+    const h = household();
+    const all = () => everything(h.db, ["recurring_items", "recurring_nudges"]);
+    const { id } = h.act("confirm", { merchant: "samplecast" });
+    const other = h.act("confirm", { merchant: "sample rent" });
+    h.act("edit", { id, owner: "Sam", category: "Video" });
+    for (const first of FIRST[action] ?? []) h.act(first, { id });
+    const was = all();
+    const done = h.act(action, { id, ...fields });
+    assert.match(done.receipt!, /^[\w-]{43}$/);
+    for (const receipt of [done.receipt!, other.receipt!]) { assert.ok(!seen.has(receipt)); seen.add(receipt); }
+    const now = all();
+    assert.notDeepEqual(now, was, action);
+
+    // Made up, another item's, one character out, and its own for another item.
+    const nearly = `${done.receipt!.startsWith("A") ? "B" : "A"}${done.receipt!.slice(1)}`;
+    for (const [of, receipt] of [[id, "A".repeat(43)], [id, other.receipt], [id, nearly], [other.id, done.receipt]] as const) assert.throws(() => h.act("undo", { id: of, receipt }), refused(409), action);
+    for (const receipt of [undefined, null, "", done.receipt!.slice(1), `${done.receipt}=`, [done.receipt], 5]) assert.throws(() => h.act("undo", { id, receipt }), refused(400), action);
+    assert.deepEqual(all(), now, action);
+
+    assert.equal(h.back(done).receipt, null);
+    assert.deepEqual(all(), was, action);
+    assert.throws(() => h.back(done), refused(409), action);
+    assert.deepEqual(all(), was, action);
+  }
+});
+
+test("an undo from before a newer change does nothing, whichever way round and even if the two came to the same", () => {
+  const h = household();
+  const { id } = h.act("confirm", { merchant: "samplecast" });
+  const first = h.act("edit", { id, amount_cents: 1599 });
+  const typed = h.act("edit", { id, amount_cents: 1599 }); // on another device, by hand
+  assert.throws(() => h.back(first), refused(409, /can't be undone/));
+  assert.equal(h.row(id).amount_cents, 1599);
+  // Taking back the newer one does not make the older one good again.
+  h.back(typed);
+  assert.throws(() => h.back(first), refused(409));
+  assert.equal(h.row(id).amount_cents, 1599);
+});
+
+test("an undo never reaches another item that was given the same id", () => {
+  const h = household();
+  const gym = h.act("add", { name: "Pixelbox Gym", amount_cents: 4500, cadence: "monthly" });
+  assert.equal(h.act("remove", { id: gym.id }).receipt, null); // added by hand, so it is gone altogether
+  const club = h.act("add", { name: "Example Club", amount_cents: 900, cadence: "monthly" });
+  assert.equal(club.id, gym.id);
+  assert.throws(() => h.back(gym), refused(409));
+  assert.equal(h.row(club.id).name, "Example Club");
+});
+
+test("adding what was turned down, and undoing that, leaves it turned down", () => {
+  const h = household();
+  h.act("dismiss", { merchant: "samplecast" });
+  const was = h.rows();
+  const added = h.act("add", { name: "Samplecast", amount_cents: 1200, cadence: "monthly", account_id: h.alex });
+  assert.equal(h.back(added).item, null);
+  assert.deepEqual([h.rows(), h.names()], [was, [[], [], ["Sample Rent"]]]);
+});
+
+test("an undo that would bring back one that gave way is refused once its id is another item's", () => {
+  const h = household();
+  const gym = h.act("add", { name: "Samplecast", amount_cents: 1200, cadence: "monthly", account_id: h.sam });
+  h.charge("2026-12-02", 12, "Samplecast", "Streaming", h.joint);
+  h.db.prepare("INSERT INTO recurring_items (name, merchant, section, amount_cents, cadence, account_id, status, origin) VALUES ('Samplecast', 'samplecast', 'subscription', 1200, 'monthly', ?, 'dismissed', 'detected')").run(h.alex);
+  const was = h.rows();
+  const moved = h.act("edit", { id: gym.id, account_id: h.alex });
+  assert.equal(h.rows().length, 1);
+  const club = h.act("add", { name: "Example Club", amount_cents: 900, cadence: "monthly" });
+  assert.equal(club.id, was[1]!.id);
+  const now = h.rows();
+  assert.throws(() => h.back(moved), refused(409, /can't be undone/));
+  assert.deepEqual(h.rows(), now);
+  // With the id free, both are back.
+  h.act("remove", { id: club.id });
+  h.back(moved);
+  assert.deepEqual(h.rows(), was);
+});
+
+test("once somebody is renamed or taken out of the household, no undo brings the old name back", () => {
+  const h = household();
+  const { id } = h.act("confirm", { merchant: "samplecast" });
+  h.act("set_owner", { id, owner: "Sam" });
+  let moved = h.act("move", { id, section: "bill" });
+  updatePerson(h.db, h.samId, { name: "Robin", birthYear: null, relationship: "partner" });
+  assert.throws(() => h.back(moved), refused(409));
+  assert.equal(h.row(id).owner, "Robin");
+  moved = h.act("move", { id, section: "subscription" });
+  updateAccount(h.db, h.sam, { owner: "joint" });
+  removePerson(h.db, h.samId);
+  assert.throws(() => h.back(moved), refused(409));
+  assert.equal(h.row(id).owner, null);
 });
 
 // ── Over HTTP ────────────────────────────────────────────────────────────────
@@ -289,9 +397,11 @@ test("/api/recurring: the same gate as every change, its own fields for each act
     // Two presses at once: one of them does it.
     const both = await Promise.all([post({ action: "confirm", merchant }), post({ action: "confirm", merchant })]);
     assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
-    const { id, item } = both.find((r) => r.status === 200)!.body;
+    const { id, item, receipt } = both.find((r) => r.status === 200)!.body;
     assert.equal(item.merchant, merchant);
-    assert.deepEqual((await post({ action: "undo", id, of: "confirm" })).body, { id, item: null });
+    // The receipt is in that one answer, and in nothing that is read.
+    assert.ok(!(await raw("GET", "/api/recurring", { host: own.host })).body.includes(receipt));
+    assert.deepEqual((await post({ action: "undo", id, receipt })).body, { id, item: null, receipt: null });
     assert.deepEqual([(await list()).body, stored()], [before, empty]);
     // Narrowed to a person, in whatever capitals; a name nobody has is not repeated.
     const alex = (await list("?who=aLeX")).body;
@@ -302,13 +412,14 @@ test("/api/recurring: the same gate as every change, its own fields for each act
     const kept = (await post({ action: "confirm", merchant })).body.id as number;
     const start = stored();
     const MARK = "Mallory7f3a";
+    const NOBODYS = `${MARK}${"_".repeat(32)}`;
     const added = { action: "add", name: MARK, amount_cents: 1000, cadence: "monthly" };
     const edited = (fields: object) => ({ action: "edit", id: kept, ...fields });
     const bad: [unknown, number][] = [
       [{}, 400], [{ action: MARK }, 400], [{ action: "constructor" }, 400], [{ action: "__proto__" }, 400], [{ action: ["pause"], id: kept }, 400], [{ action: null }, 400],
       // A field of another action's, one of the table's, or one nobody knows.
       [{ ...added, id: kept }, 400], [{ ...added, status: "active" }, 400], [{ ...added, origin: "detected" }, 400], [{ ...added, merchant: MARK }, 400], [{ ...added, owner_set: 1 }, 400], [{ ...added, [MARK]: 1 }, 400],
-      [edited({ amount_cents: 5, updated_at: null }), 400], [edited({ status: "paused" }), 400], [{ action: "pause", id: kept, note: MARK }, 400], [{ action: "move", id: kept, section: "bill", merchant }, 400], [{ action: "confirm", merchant, amount_cents: 1 }, 400], [{ action: "undo", id: kept, of: "confirm", status: "active" }, 400],
+      [edited({ amount_cents: 5, updated_at: null }), 400], [edited({ status: "paused" }), 400], [{ action: "pause", id: kept, note: MARK }, 400], [{ action: "move", id: kept, section: "bill", merchant }, 400], [{ action: "confirm", merchant, amount_cents: 1 }, 400], [{ action: "undo", id: kept, receipt: NOBODYS, status: "active" }, 400],
       [{ action: "add", name: MARK }, 400], [{ action: "add", amount_cents: 5, cadence: "monthly" }, 400], [{ action: "add", name: MARK, amount_cents: 5 }, 400],
       ...["", "   ", "1234567", "x".repeat(61), MARK.repeat(60), "a\u202eb", "a\u0007b", 5, null, [MARK], { [MARK]: 1 }].map((name): [unknown, number] => [{ ...added, name }, 400]),
       ...[0, -5, 1.5, 100_000_001, 1e300, "1000", MARK, null, [5]].flatMap((amount_cents): [unknown, number][] => [[{ ...added, amount_cents }, 400], [edited({ amount_cents }), 400]]),
@@ -319,14 +430,13 @@ test("/api/recurring: the same gate as every change, its own fields for each act
       ...["", MARK.repeat(5), "Transfer", 5, "a\u202eb"].map((category): [unknown, number] => [{ ...added, category }, 400]),
       ...[MARK, "adhoc", "", null, 5, undefined].flatMap((section): [unknown, number][] => [[{ action: "move", id: kept, section }, 400], ...(section === undefined ? [] : [[{ ...added, section }, 400] as [unknown, number]])]),
       ...["edit", "move", "set_owner", "pause", "resume", "cancel", "uncancel", "remove", "undo", "accept_price", "keep_price", "nudge_still_using", "nudge_snooze"].flatMap((action) => {
-        const rest = { edit: { amount_cents: 5 }, move: { section: "bill" }, set_owner: { owner: null }, undo: { of: "confirm" }, accept_price: { amount_cents: 5 }, keep_price: { amount_cents: 5 }, nudge_still_using: { kinds: ["unused"] }, nudge_snooze: { kinds: ["unused"] } }[action];
+        const rest = { edit: { amount_cents: 5 }, move: { section: "bill" }, set_owner: { owner: null }, undo: { receipt: NOBODYS }, accept_price: { amount_cents: 5 }, keep_price: { amount_cents: 5 }, nudge_still_using: { kinds: ["unused"] }, nudge_snooze: { kinds: ["unused"] } }[action];
         return [...[undefined, String(kept), 0, -1, 1.5, 1e300, null, true, [kept], `${kept} OR 1=1`].map((id): [unknown, number] => [{ action, ...rest, id }, 400]), [{ action, ...rest, id: 999999 }, 404] as [unknown, number]];
       }),
       ...["confirm", "dismiss"].flatMap((action): [unknown, number][] => [[{ action }, 400], [{ action, merchant: 5 }, 400], [{ action, merchant: "" }, 400], [{ action, merchant: MARK.repeat(50) }, 400], [{ action, merchant: MARK }, 409], [{ action, merchant }, 409]]),
-      [{ action: "confirm", merchant, section: MARK }, 400], [{ action: "undo", id: kept, of: MARK }, 400], [{ action: "undo", id: kept, of: "remove", status: MARK }, 400], [{ action: "undo", id: kept, of: "remove", status: "active" }, 409], [{ action: "resume", id: kept }, 409], [{ action: "uncancel", id: kept, status: MARK }, 400],
+      [{ action: "confirm", merchant, section: MARK }, 400], [{ action: "undo", id: kept }, 400], [{ action: "undo", id: kept, receipt: MARK }, 400], [{ action: "undo", id: kept, receipt: [NOBODYS] }, 400], [{ action: "undo", id: kept, receipt: NOBODYS }, 409], [{ action: "undo", id: kept, receipt: NOBODYS, amount_cents: 5 }, 400], [{ action: "undo", id: kept, of: "confirm" }, 400], [{ action: "resume", id: kept }, 409], [{ action: "uncancel", id: kept, status: "paused" }, 400],
       ...["accept_price", "keep_price"].flatMap((action): [unknown, number][] => [[{ action, id: kept }, 400], [{ action, id: kept, amount_cents: MARK }, 400], [{ action, id: kept, amount_cents: 99999 }, 409], [{ action, id: kept, amount_cents: 5, kinds: ["unused"] }, 400]]),
       ...["nudge_still_using", "nudge_snooze"].flatMap((action): [unknown, number][] => [undefined, [], MARK, [MARK], ["price_change"], ["unused", "duplicate", "unused"], { 0: "unused", length: 1 }, [["unused"]]].map((kinds): [unknown, number] => [{ action, id: kept, kinds }, 400])),
-      [{ action: "undo", id: kept, of: "nudge" }, 400], [{ action: "undo", id: kept, of: "nudge", kinds: ["unused"] }, 409], [{ action: "undo", id: kept, of: "accept_price" }, 400], [{ action: "undo", id: kept, of: "accept_price", amount_cents: 5 }, 409], [{ action: "undo", id: kept, of: "keep_price" }, 409], [{ action: "undo", id: kept, of: "keep_price", amount_cents: 5 }, 400],
       [`{"action": "${MARK}"`, 400], [`["${MARK}"]`, 400], ["null", 400], ["", 400], [{ ...added, pad: MARK + "x".repeat(200_000) }, 413],
     ];
     for (const [body, status] of bad) {

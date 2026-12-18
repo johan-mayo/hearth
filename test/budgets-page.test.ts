@@ -105,6 +105,37 @@ test("Edit opens the dialog at that budget, Set one at that category, and what i
   });
 });
 
+test("Undo takes back what was saved, and leaves alone a budget that has been changed again since", { skip: noBrowser }, async () => {
+  const { path } = household();
+  await withApp(path, "#budgets", ROW, async ({ p, press, type, says, gone, stored }) => {
+    const amounts = () => stored((db) => Object.fromEntries(listBudgets(db).map((b) => [b.category, b.monthly_cents])));
+    const save = async (typed: Record<string, string>) => {
+      await press(".budget-rows", "Edit the Groceries budget");
+      await p.until("document.activeElement.dataset.category === 'Groceries'", "the field");
+      for (const [category, dollars] of Object.entries(typed)) await type(`dialog input[data-category=${category}]`, dollars);
+      await press("dialog", "Save");
+      await gone("dialog");
+    };
+    const start = amounts();
+    await save({ Groceries: "90", Shopping: "75" });
+    await says(".toast", "2 budgets saved");
+    assert.deepEqual(amounts(), { ...start, Groceries: 9000, Shopping: 7500 });
+    await press(".toast", "Undo");
+    await says(".toast", "Undone: Groceries is back to $600 a month, Shopping has no budget.");
+    assert.deepEqual(amounts(), start);
+
+    // Groceries is changed on another device before this page undoes: that stays, and the rest goes back.
+    await save({ Groceries: "90", Shopping: "75" });
+    await says(".toast", "2 budgets saved");
+    const db = openDb(path);
+    setBudget(db, "Groceries", 12300);
+    db.close();
+    await press(".toast", "Undo");
+    await says(".toast", "That wasn't all undone. Groceries: That can't be undone any more.");
+    assert.deepEqual(amounts(), { ...start, Groceries: 12300 });
+  });
+});
+
 test("with no budgets it offers to set one, and one person's view says whose they are", { skip: noBrowser }, async () => {
   await withApp(household([]).path, "#budgets", "main h1", async ({ text, says, p }) => {
     await says("main", "No budgets yet.");
@@ -115,6 +146,10 @@ test("with no budgets it offers to set one, and one person's view says whose the
     await says("main", "Together");
     assert.equal(await p.run(`document.querySelector('${ROW}')`), null);
     assert.equal(await has("main", "New budget"), false);
+    // Said wherever one person's view is on show, and of the switch itself: it is a view, and keeps nothing from anyone.
+    const said = "The person switch changes what is shown. It isn't a permission: everyone who can open Hearth can see and change everything.";
+    assert.ok((await text(".viewing")).endsWith(said));
+    assert.deepEqual(await p.run("(() => { const w = document.querySelector('.who'); return [w.title, w.getAttribute('aria-description')]; })()"), [said, said]);
     assert.doesNotMatch(await text("main"), /\$140/);
   });
 });
