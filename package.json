@@ -28,7 +28,7 @@
     "demo:fresh": "pnpm build && rm -f .demo/fresh.db .demo/fresh.db-wal .demo/fresh.db-shm && mkdir -p .demo && FIN_DB=.demo/fresh.db PORT=4782 pnpm api"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "csv-parse": "^7.0.3",
     "zod": "^4.6.7"
   },
